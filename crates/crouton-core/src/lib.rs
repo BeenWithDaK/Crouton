@@ -92,6 +92,7 @@ pub enum SendResult {
     ApprovalRequired(ApprovalRequest),
     NotReachable,
     PermissionDenied,
+    ApprovalDenied { approval_id: String },
     ThreadLimitReached { thread_id: String, limit: usize },
     UnknownSender,
 }
@@ -300,27 +301,43 @@ impl CrumbsBus {
     }
 
     pub fn resolve_approval(&mut self, approval_id: &str, approved: bool) -> Option<SendResult> {
-        let mut request = self.approvals.remove(approval_id)?;
-        request.approved = Some(approved);
-        if approved {
-            let thread_id = request.crumb.thread_id.clone();
-            if self.exchange_count(&thread_id) >= self.exchange_limit {
-                return Some(SendResult::ThreadLimitReached {
-                    thread_id,
-                    limit: self.exchange_limit,
-                });
-            }
-            let mut crumb = request.crumb;
-            crumb.exchange = self.exchange_count(&crumb.thread_id) + 1;
-            crumb.requires_approval = false;
-            self.deliver(crumb.clone());
-            Some(SendResult::Delivered(crumb))
-        } else {
-            self.approvals.insert(request.id.clone(), request);
-            Some(SendResult::ApprovalRequired(
-                self.approvals.get(approval_id)?.clone(),
-            ))
+        let request = self.approvals.remove(approval_id)?;
+        if !approved {
+            return Some(SendResult::ApprovalDenied {
+                approval_id: request.id,
+            });
         }
+        let crumb = &request.crumb;
+        if !self
+            .agents
+            .get(&crumb.sender)
+            .is_some_and(|endpoint| endpoint.connected)
+            || !crumb
+                .recipient
+                .as_ref()
+                .and_then(|recipient| self.agents.get(recipient))
+                .is_some_and(|endpoint| endpoint.connected)
+        {
+            return Some(SendResult::NotReachable);
+        }
+        if !crumb.recipient.as_ref().is_some_and(|recipient| {
+            self.permissions
+                .contains(&(crumb.sender.clone(), recipient.clone()))
+        }) {
+            return Some(SendResult::PermissionDenied);
+        }
+        let thread_id = crumb.thread_id.clone();
+        if self.exchange_count(&thread_id) >= self.exchange_limit {
+            return Some(SendResult::ThreadLimitReached {
+                thread_id,
+                limit: self.exchange_limit,
+            });
+        }
+        let mut crumb = request.crumb;
+        crumb.exchange = self.exchange_count(&crumb.thread_id) + 1;
+        crumb.requires_approval = false;
+        self.deliver(crumb.clone());
+        Some(SendResult::Delivered(crumb))
     }
 
     pub fn set_thread_muted(&mut self, thread_id: &str, muted: bool) -> bool {
@@ -328,6 +345,16 @@ impl CrumbsBus {
             return false;
         };
         thread.thread.muted = muted;
+        true
+    }
+
+    pub fn set_thread_project(&mut self, thread_id: &str, project_id: Option<String>) -> bool {
+        let Some(thread) = self.threads.get_mut(thread_id) else {
+            return false;
+        };
+        if thread.thread.project_id.is_none() {
+            thread.thread.project_id = project_id;
+        }
         true
     }
 
@@ -339,6 +366,13 @@ impl CrumbsBus {
         self.threads.get(thread_id).map(|state| &state.thread)
     }
 
+    pub fn threads(&self) -> Vec<Thread> {
+        self.threads
+            .values()
+            .map(|state| state.thread.clone())
+            .collect()
+    }
+
     pub fn thread_messages(&self, thread_id: &str) -> &[Crumb] {
         self.threads
             .get(thread_id)
@@ -347,6 +381,10 @@ impl CrumbsBus {
 
     pub fn feed(&self) -> &[Crumb] {
         &self.feed
+    }
+
+    pub fn exchange_limit(&self) -> usize {
+        self.exchange_limit
     }
 
     pub fn mentions(&self) -> &[MentionNotification] {
@@ -525,6 +563,36 @@ mod tests {
         ));
         assert_eq!(bus.mentions().len(), 1);
         assert_eq!(bus.mentions()[0].mentioned_agent, "red-fox");
+    }
+
+    #[test]
+    fn approval_rechecks_permission_and_rejection_does_not_deliver() {
+        let mut bus = bus(20);
+        let SendResult::ApprovalRequired(request) =
+            bus.send("red-fox", "blue-heron", "thread", "act", true, 5)
+        else {
+            panic!("cross-machine action should require approval");
+        };
+        bus.revoke_name_pair("red-fox", "blue-heron");
+        assert_eq!(
+            bus.resolve_approval(&request.id, true),
+            Some(SendResult::PermissionDenied)
+        );
+        assert!(bus.feed().is_empty());
+
+        bus.set_permission("red-fox", "blue-heron", true);
+        let SendResult::ApprovalRequired(request) =
+            bus.send("red-fox", "blue-heron", "thread", "act", true, 6)
+        else {
+            panic!("cross-machine action should require approval");
+        };
+        assert_eq!(
+            bus.resolve_approval(&request.id, false),
+            Some(SendResult::ApprovalDenied {
+                approval_id: request.id
+            })
+        );
+        assert!(bus.feed().is_empty());
     }
 
     #[test]
