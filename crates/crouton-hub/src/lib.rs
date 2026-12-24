@@ -1,10 +1,12 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use crouton_core::{
     Agent, AgentStatus, ApprovalRequest, CrumbsBus, Machine, MentionNotification, Permission,
     Project, SendResult, Thread, Timestamp,
 };
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -65,24 +67,24 @@ impl Hub {
         machine_tokens: Vec<(String, String)>,
         now: Timestamp,
     ) {
-        let mut machine_map = self.machines.lock().unwrap();
+        let mut machine_map = self.machines.lock();
         for mut machine in machines {
             machine.online = false;
             machine_map.insert(machine.id.clone(), machine);
         }
         drop(machine_map);
-        let mut token_map = self.machine_tokens.lock().unwrap();
+        let mut token_map = self.machine_tokens.lock();
         for (machine_id, digest) in machine_tokens {
             token_map.insert(machine_id, digest);
         }
         drop(token_map);
-        let mut projects_map = self.projects.lock().unwrap();
+        let mut projects_map = self.projects.lock();
         for project in projects {
             projects_map.insert(project.id.clone(), project);
         }
         drop(projects_map);
-        let mut agent_map = self.agents.lock().unwrap();
-        let mut bus = self.crumbs.lock().unwrap();
+        let mut agent_map = self.agents.lock();
+        let mut bus = self.crumbs.lock();
         for agent in &mut agents {
             if agent.status == AgentStatus::Running {
                 agent.status = AgentStatus::Stopped;
@@ -92,7 +94,7 @@ impl Hub {
             bus.set_connected(&agent.name, false);
             agent_map.insert(agent.id.clone(), agent.clone());
         }
-        let mut permissions_map = self.permissions.lock().unwrap();
+        let mut permissions_map = self.permissions.lock();
         for permission in permissions {
             if permission.allowed {
                 bus.set_permission(&permission.sender, &permission.recipient, true);
@@ -111,7 +113,7 @@ impl Hub {
         if enrollment_token != self.enrollment_token {
             return Err(HubError::InvalidEnrollmentToken);
         }
-        let mut machines = self.machines.lock().unwrap();
+        let mut machines = self.machines.lock();
         if let Some(machine) = machines.values_mut().find(|machine| machine.name == name) {
             machine.address = address;
             machine.online = true;
@@ -120,7 +122,6 @@ impl Hub {
             let id = machine.id.clone();
             self.machine_tokens
                 .lock()
-                .unwrap()
                 .insert(id, Self::token_digest(&token));
             return Ok(MachineRegistration {
                 machine: machine.clone(),
@@ -139,7 +140,6 @@ impl Hub {
         machines.insert(id.clone(), machine.clone());
         self.machine_tokens
             .lock()
-            .unwrap()
             .insert(id, Self::token_digest(&token));
         Ok(MachineRegistration {
             machine,
@@ -154,7 +154,7 @@ impl Hub {
         now: Timestamp,
     ) -> Result<Machine, HubError> {
         self.authenticate_machine(machine_id, token)?;
-        let mut machines = self.machines.lock().unwrap();
+        let mut machines = self.machines.lock();
         let machine = machines
             .get_mut(machine_id)
             .ok_or(HubError::UnknownMachine)?;
@@ -164,7 +164,7 @@ impl Hub {
     }
 
     pub fn machines(&self, now: Timestamp) -> Vec<Machine> {
-        let mut machines = self.machines.lock().unwrap();
+        let mut machines = self.machines.lock();
         for machine in machines.values_mut() {
             machine.online = now.saturating_sub(machine.last_seen_at) <= self.offline_after_secs;
         }
@@ -187,20 +187,18 @@ impl Hub {
         };
         self.projects
             .lock()
-            .unwrap()
             .insert(project.id.clone(), project.clone());
         project
     }
 
     pub fn projects(&self) -> Vec<Project> {
-        self.projects.lock().unwrap().values().cloned().collect()
+        self.projects.lock().values().cloned().collect()
     }
 
     pub fn project_directory(&self, project_id: Option<&str>) -> Option<String> {
         project_id.and_then(|id| {
             self.projects
                 .lock()
-                .unwrap()
                 .get(id)
                 .and_then(|project| project.default_directory.clone())
         })
@@ -215,16 +213,15 @@ impl Hub {
         now: Timestamp,
     ) -> Result<Agent, HubError> {
         self.authenticate_machine(machine_id, token)?;
-        if !self.machines.lock().unwrap().contains_key(machine_id) {
+        if !self.machines.lock().contains_key(machine_id) {
             return Err(HubError::UnknownMachine);
         }
-        let mut agents = self.agents.lock().unwrap();
+        let mut agents = self.agents.lock();
         if agents.values().any(|agent| agent.name == name) {
             return Err(HubError::DuplicateAgentName);
         }
         self.crumbs
             .lock()
-            .unwrap()
             .register_agent(name.clone(), machine_id.to_owned())
             .map_err(|_| HubError::DuplicateAgentName)?;
         let agent = Agent {
@@ -237,7 +234,7 @@ impl Hub {
             pinned: false,
         };
         agents.insert(agent.id.clone(), agent.clone());
-        if let Some(machine) = self.machines.lock().unwrap().get_mut(machine_id) {
+        if let Some(machine) = self.machines.lock().get_mut(machine_id) {
             machine.last_seen_at = now;
             machine.online = true;
         }
@@ -245,14 +242,11 @@ impl Hub {
     }
 
     pub fn stop_agent(&self, agent_id: &str, now: Timestamp) -> Result<Agent, HubError> {
-        let mut agents = self.agents.lock().unwrap();
+        let mut agents = self.agents.lock();
         let agent = agents.get_mut(agent_id).ok_or(HubError::UnknownAgent)?;
         agent.status = AgentStatus::Stopped;
         agent.stopped_at = Some(now);
-        self.crumbs
-            .lock()
-            .unwrap()
-            .set_connected(&agent.name, false);
+        self.crumbs.lock().set_connected(&agent.name, false);
         Ok(agent.clone())
     }
 
@@ -268,7 +262,6 @@ impl Hub {
         if self
             .agents
             .lock()
-            .unwrap()
             .get(agent_id)
             .is_none_or(|agent| agent.machine_id != machine_id)
         {
@@ -278,11 +271,11 @@ impl Hub {
     }
 
     pub fn restart_agent(&self, agent_id: &str) -> Result<Agent, HubError> {
-        let mut agents = self.agents.lock().unwrap();
+        let mut agents = self.agents.lock();
         let agent = agents.get_mut(agent_id).ok_or(HubError::UnknownAgent)?;
         agent.status = AgentStatus::Running;
         agent.stopped_at = None;
-        self.crumbs.lock().unwrap().set_connected(&agent.name, true);
+        self.crumbs.lock().set_connected(&agent.name, true);
         Ok(agent.clone())
     }
 
@@ -298,7 +291,6 @@ impl Hub {
         if self
             .agents
             .lock()
-            .unwrap()
             .get(agent_id)
             .is_none_or(|agent| agent.machine_id != machine_id)
         {
@@ -319,7 +311,6 @@ impl Hub {
         let agent = self
             .agents
             .lock()
-            .unwrap()
             .get(agent_id)
             .cloned()
             .ok_or(HubError::UnknownAgent)?;
@@ -330,14 +321,14 @@ impl Hub {
     }
 
     pub fn set_agent_pinned(&self, agent_id: &str, pinned: bool) -> Result<Agent, HubError> {
-        let mut agents = self.agents.lock().unwrap();
+        let mut agents = self.agents.lock();
         let agent = agents.get_mut(agent_id).ok_or(HubError::UnknownAgent)?;
         agent.pinned = pinned;
         Ok(agent.clone())
     }
 
     pub fn agents(&self) -> Vec<Agent> {
-        self.agents.lock().unwrap().values().cloned().collect()
+        self.agents.lock().values().cloned().collect()
     }
 
     pub fn generate_agent_name(&self) -> Option<String> {
@@ -349,7 +340,7 @@ impl Hub {
             "badger", "beaver", "bluebird", "crane", "dolphin", "falcon", "fox", "heron", "otter",
             "panda", "raven", "turtle", "whale", "wolf", "wren", "yak",
         ];
-        let agents = self.agents.lock().unwrap();
+        let agents = self.agents.lock();
         for _ in 0..(ADJECTIVES.len() * NOUNS.len()) {
             let bytes = Uuid::new_v4();
             let name = format!(
@@ -365,16 +356,15 @@ impl Hub {
     }
 
     pub fn agent(&self, agent_id: &str) -> Option<Agent> {
-        self.agents.lock().unwrap().get(agent_id).cloned()
+        self.agents.lock().get(agent_id).cloned()
     }
 
     pub fn set_permission(&self, sender: &str, recipient: &str, allowed: bool) {
         self.crumbs
             .lock()
-            .unwrap()
             .set_permission(sender, recipient, allowed);
         let pair = (sender.to_owned(), recipient.to_owned());
-        let mut permissions = self.permissions.lock().unwrap();
+        let mut permissions = self.permissions.lock();
         if allowed {
             permissions.insert(pair);
         } else {
@@ -385,7 +375,6 @@ impl Hub {
     pub fn permissions(&self) -> Vec<Permission> {
         self.permissions
             .lock()
-            .unwrap()
             .iter()
             .map(|(sender, recipient)| Permission {
                 sender: sender.clone(),
@@ -406,7 +395,6 @@ impl Hub {
     ) -> SendResult {
         self.crumbs
             .lock()
-            .unwrap()
             .send(sender, recipient, thread_id, body, is_action, now)
     }
 
@@ -427,7 +415,6 @@ impl Hub {
         let owns_sender = self
             .agents
             .lock()
-            .unwrap()
             .values()
             .any(|agent| agent.name == sender && agent.machine_id == machine_id);
         if !owns_sender {
@@ -451,7 +438,6 @@ impl Hub {
         let result = self
             .crumbs
             .lock()
-            .unwrap()
             .send_human(recipient, thread_id, body, now);
         if matches!(&result, SendResult::Delivered(_)) {
             self.set_thread_project_from_agents(thread_id, "human", Some(recipient));
@@ -460,11 +446,7 @@ impl Hub {
     }
 
     pub fn resolve_approval(&self, approval_id: &str, approved: bool) -> Option<SendResult> {
-        let result = self
-            .crumbs
-            .lock()
-            .unwrap()
-            .resolve_approval(approval_id, approved)?;
+        let result = self.crumbs.lock().resolve_approval(approval_id, approved)?;
         if let SendResult::Delivered(crumb) = &result {
             self.set_thread_project_from_agents(
                 &crumb.thread_id,
@@ -478,7 +460,6 @@ impl Hub {
     pub fn approvals(&self) -> Vec<ApprovalRequest> {
         self.crumbs
             .lock()
-            .unwrap()
             .approvals()
             .into_iter()
             .cloned()
@@ -486,42 +467,35 @@ impl Hub {
     }
 
     pub fn feed(&self) -> Vec<crouton_core::Crumb> {
-        self.crumbs.lock().unwrap().feed().to_vec()
+        self.crumbs.lock().feed().to_vec()
     }
 
     pub fn exchange_limit(&self) -> usize {
-        self.crumbs.lock().unwrap().exchange_limit()
+        self.crumbs.lock().exchange_limit()
     }
 
     pub fn mentions(&self) -> Vec<MentionNotification> {
-        self.crumbs.lock().unwrap().mentions().to_vec()
+        self.crumbs.lock().mentions().to_vec()
     }
 
     pub fn thread(&self, thread_id: &str) -> Option<Thread> {
-        self.crumbs.lock().unwrap().thread(thread_id).cloned()
+        self.crumbs.lock().thread(thread_id).cloned()
     }
 
     pub fn threads(&self) -> Vec<Thread> {
-        self.crumbs.lock().unwrap().threads()
+        self.crumbs.lock().threads()
     }
 
     pub fn thread_messages(&self, thread_id: &str) -> Vec<crouton_core::Crumb> {
-        self.crumbs
-            .lock()
-            .unwrap()
-            .thread_messages(thread_id)
-            .to_vec()
+        self.crumbs.lock().thread_messages(thread_id).to_vec()
     }
 
     pub fn set_thread_muted(&self, thread_id: &str, muted: bool) -> bool {
-        self.crumbs
-            .lock()
-            .unwrap()
-            .set_thread_muted(thread_id, muted)
+        self.crumbs.lock().set_thread_muted(thread_id, muted)
     }
 
     fn authenticate_machine(&self, machine_id: &str, token: &str) -> Result<(), HubError> {
-        match self.machine_tokens.lock().unwrap().get(machine_id) {
+        match self.machine_tokens.lock().get(machine_id) {
             Some(expected)
                 if Self::constant_time_eq(
                     expected.as_bytes(),
@@ -536,11 +510,11 @@ impl Hub {
     }
 
     pub fn machine_token_digest(&self, machine_id: &str) -> Option<String> {
-        self.machine_tokens.lock().unwrap().get(machine_id).cloned()
+        self.machine_tokens.lock().get(machine_id).cloned()
     }
 
     fn touch_machine(&self, machine_id: &str, now: Timestamp) {
-        if let Some(machine) = self.machines.lock().unwrap().get_mut(machine_id) {
+        if let Some(machine) = self.machines.lock().get_mut(machine_id) {
             machine.online = true;
             machine.last_seen_at = now;
         }
@@ -548,7 +522,7 @@ impl Hub {
 
     fn refresh_connectivity(&self, now: Timestamp) {
         let online_machines: HashMap<String, bool> = {
-            let mut machines = self.machines.lock().unwrap();
+            let mut machines = self.machines.lock();
             for machine in machines.values_mut() {
                 machine.online =
                     now.saturating_sub(machine.last_seen_at) <= self.offline_after_secs;
@@ -562,7 +536,6 @@ impl Hub {
         let connected_agents: Vec<(String, bool)> = self
             .agents
             .lock()
-            .unwrap()
             .values()
             .map(|agent| {
                 (
@@ -575,7 +548,7 @@ impl Hub {
                 )
             })
             .collect();
-        let mut bus = self.crumbs.lock().unwrap();
+        let mut bus = self.crumbs.lock();
         for (name, connected) in connected_agents {
             bus.set_connected(&name, connected);
         }
@@ -602,7 +575,7 @@ impl Hub {
         sender: &str,
         recipient: Option<&str>,
     ) {
-        let agents = self.agents.lock().unwrap();
+        let agents = self.agents.lock();
         let project_id = agents
             .values()
             .find(|agent| agent.name == sender)
@@ -615,9 +588,23 @@ impl Hub {
                         .and_then(|agent| agent.project_id.clone())
                 })
             });
-        self.crumbs
-            .lock()
-            .unwrap()
-            .set_thread_project(thread_id, project_id);
+        self.crumbs.lock().set_thread_project(thread_id, project_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locks_stay_usable_after_a_panicking_holder() {
+        let hub = Hub::new("enroll");
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = hub.machines.lock();
+            panic!("simulated request panic");
+        }));
+        assert!(panic.is_err());
+        assert!(hub.machines(0).is_empty());
+        assert!(hub.register_machine("laptop", None, "enroll", 1).is_ok());
     }
 }

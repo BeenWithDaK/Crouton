@@ -13,12 +13,13 @@ use axum::{
 use crouton_core::{Agent, Machine, Permission, Project, SendResult, Timestamp};
 use crouton_hub::{Hub, HubError};
 use futures_util::stream;
+use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::broadcast;
@@ -161,7 +162,6 @@ impl Store {
         };
         self.connection
             .lock()
-            .unwrap()
             .execute(query, params![id, json])
             .map_err(|error| error.to_string())?;
         Ok(())
@@ -174,7 +174,6 @@ impl Store {
         };
         self.connection
             .lock()
-            .unwrap()
             .execute(query, params![id])
             .map_err(|error| error.to_string())?;
         Ok(())
@@ -183,7 +182,6 @@ impl Store {
     fn save_machine_token(&self, machine_id: &str, digest: &str) -> Result<(), String> {
         self.connection
             .lock()
-            .unwrap()
             .execute(
                 "INSERT OR REPLACE INTO machine_tokens (machine_id, digest) VALUES (?1, ?2)",
                 params![machine_id, digest],
@@ -193,7 +191,7 @@ impl Store {
     }
 
     fn load_machine_tokens(&self) -> Result<Vec<(String, String)>, String> {
-        let connection = self.connection.lock().unwrap();
+        let connection = self.connection.lock();
         let mut statement = connection
             .prepare("SELECT machine_id, digest FROM machine_tokens")
             .map_err(|error| error.to_string())?;
@@ -212,7 +210,7 @@ impl Store {
             "permissions" => "SELECT data FROM permissions",
             _ => return Err("unsupported storage table".to_owned()),
         };
-        let connection = self.connection.lock().unwrap();
+        let connection = self.connection.lock();
         let mut statement = connection
             .prepare(query)
             .map_err(|error| error.to_string())?;
@@ -891,7 +889,6 @@ mod tests {
         let stored: String = store
             .connection
             .lock()
-            .unwrap()
             .query_row(
                 "SELECT data FROM machines WHERE id = ?1",
                 params![machine.id],
