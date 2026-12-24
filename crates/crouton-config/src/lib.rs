@@ -113,12 +113,44 @@ fn secrets_path() -> Result<PathBuf, String> {
 }
 
 fn file_store_set(path: &Path, service: &str, account: &str, secret: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "invalid secrets file path".to_owned())?;
+    create_private_dir(parent)?;
+    let _lock = lock_secrets(path)?;
     let mut secrets = read_secrets(path)?;
     secrets
         .entry(service.to_owned())
         .or_default()
         .insert(account.to_owned(), secret.to_owned());
     write_secrets(path, &secrets)
+}
+
+// Held across the whole read-modify-write so concurrent writers cannot drop each
+// other's entries; the advisory lock is released when the returned file drops.
+fn lock_secrets(path: &Path) -> Result<fs::File, String> {
+    let lock_path = lock_path(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|error| format!("{}: {error}", lock_path.display()))?;
+    fs4::FileExt::lock(&file).map_err(|error| format!("{}: {error}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".lock");
+    path.with_file_name(name)
 }
 
 fn file_store_get(path: &Path, service: &str, account: &str) -> Result<String, String> {
@@ -142,14 +174,21 @@ fn write_secrets(path: &Path, secrets: &SecretMap) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "invalid secrets file path".to_owned())?;
-    create_private_dir(parent)?;
     let contents = serde_json::to_vec_pretty(secrets).map_err(|error| error.to_string())?;
-    let temp = parent.join(format!(".{SECRETS_FILE_NAME}.{}", std::process::id()));
-    write_private_file(&temp, &contents)?;
+    let temp = temp_path(path, parent);
+    create_private_file(&temp, &contents)?;
     fs::rename(&temp, path).map_err(|error| {
         let _ = fs::remove_file(&temp);
         error.to_string()
     })
+}
+
+fn temp_path(path: &Path, parent: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    parent.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()))
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), String> {
@@ -170,24 +209,30 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+fn create_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // create_new fails on an existing path, including a symlink, so a planted
+    // link cannot redirect the secrets to another file.
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|error| error.to_string())?;
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|error| error.to_string())?;
     }
-    file.write_all(contents)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| error.to_string())
+    if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 pub fn config_repo() -> Result<PathBuf, String> {
@@ -595,7 +640,7 @@ mod tests {
         ))
     }
 
-    fn run_secret_helper(dir: &Path, action: &str, token_env: Option<&str>) -> Output {
+    fn secret_helper_command(dir: &Path, action: &str) -> Command {
         let exe = std::env::current_exe().unwrap();
         let mut command = Command::new(exe);
         command
@@ -610,6 +655,11 @@ mod tests {
             .env("CROUTON_TEST_SECRET_ACTION", action)
             .env("CROUTON_TEST_SECRET_OUTPUT", dir.join("read-token"))
             .env_remove("CROUTON_MACHINE_TOKEN");
+        command
+    }
+
+    fn run_secret_helper(dir: &Path, action: &str, token_env: Option<&str>) -> Output {
+        let mut command = secret_helper_command(dir, action);
         if let Some(token) = token_env {
             command.env("CROUTON_MACHINE_TOKEN", token);
         }
@@ -624,6 +674,13 @@ mod tests {
             .expect("helper needs CROUTON_TEST_SECRET_OUTPUT");
         match std::env::var("CROUTON_TEST_SECRET_ACTION").as_deref() {
             Ok("write") => store_machine_token("machine-process", "process-token").unwrap(),
+            Ok("write-many") => {
+                let prefix = std::env::var("CROUTON_TEST_SECRET_PREFIX")
+                    .expect("helper needs CROUTON_TEST_SECRET_PREFIX");
+                for index in 0..CONCURRENT_WRITER_ENTRIES {
+                    store_machine_token(&format!("{prefix}-{index}"), "shared-token").unwrap();
+                }
+            }
             Ok("read") => {
                 let token = machine_token("machine-process").unwrap();
                 fs::write(output, token).unwrap();
@@ -634,6 +691,93 @@ mod tests {
 
     fn read_helper_token(dir: &Path) -> String {
         fs::read_to_string(dir.join("read-token")).unwrap()
+    }
+
+    const CONCURRENT_WRITERS: usize = 8;
+    const CONCURRENT_WRITER_ENTRIES: usize = 10;
+
+    #[test]
+    fn concurrent_writers_keep_every_entry() {
+        use std::process::Stdio;
+        let dir = temp_config_dir("concurrent");
+        let mut children = Vec::new();
+        for writer in 0..CONCURRENT_WRITERS {
+            let mut command = secret_helper_command(&dir, "write-many");
+            command
+                .env("CROUTON_TEST_SECRET_PREFIX", format!("writer-{writer}"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            children.push((writer, command.spawn().unwrap()));
+        }
+        for (writer, child) in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "writer {writer} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let secrets = read_secrets(&dir.join(SECRETS_FILE_NAME)).unwrap();
+        let accounts = secrets.get(KEYCHAIN_SERVICE).unwrap();
+        assert_eq!(
+            accounts.len(),
+            CONCURRENT_WRITERS * CONCURRENT_WRITER_ENTRIES
+        );
+        for writer in 0..CONCURRENT_WRITERS {
+            for index in 0..CONCURRENT_WRITER_ENTRIES {
+                assert!(
+                    accounts.contains_key(&format!("writer-{writer}-{index}")),
+                    "writer {writer} entry {index} was lost"
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn temp_file_does_not_follow_planted_symlink() {
+        let dir = temp_config_dir("symlink");
+        create_private_dir(&dir).unwrap();
+        let target = dir.join("symlink-target");
+        let planted = dir.join("planted.tmp");
+        std::os::unix::fs::symlink(&target, &planted).unwrap();
+        assert!(create_private_file(&planted, b"planted-secret").is_err());
+        assert!(
+            !target.exists(),
+            "secrets were written through the planted symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_secrets_replaces_a_symlinked_target_without_following_it() {
+        let dir = temp_config_dir("symlink-target");
+        create_private_dir(&dir).unwrap();
+        let path = dir.join(SECRETS_FILE_NAME);
+        let outside = dir.join("outside.json");
+        fs::write(&outside, b"{}").unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        file_store_set(&path, KEYCHAIN_SERVICE, "machine-link", "link-token").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"{}");
+        assert!(
+            !fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            file_store_get(&path, KEYCHAIN_SERVICE, "machine-link").unwrap(),
+            "link-token"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
