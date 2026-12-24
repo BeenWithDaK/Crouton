@@ -11,7 +11,8 @@
 - OpenCode's official server documentation describes `opencode serve`, health/session REST endpoints, `prompt_async`, and server events. The adapter uses that interface instead of stdio, but the installed version is unknown and the adapter remains unverified until tested against a real installation.
 - The daemon uses one in-process hub plus a local OpenCode process manager for this alpha slice. It does not yet relay agent start/prompt/output commands to a daemon on another machine or implement reconnect backoff.
 - OpenCode output is read from the session message endpoint by polling; the daemon exposes an SSE update signal for Crouton state changes but does not proxy OpenCode's own event stream.
-- SQLite stores machine, agent, project, and permission JSON records plus machine-token digests. Crumb messages, threads, mentions, approvals, and mute state remain in memory; restarting the daemon begins a fresh Crumbs session, and startup marks previously running agents stopped.
+- `crouton-store` owns all SQLite persistence. A `schema_version` table records numbered migrations that are applied in order inside a transaction; migration 1 creates the daemon's original record tables and the Crumbs tables, and uses `IF NOT EXISTS` so databases written before `schema_version` existed are adopted without dropping rows. Later migrations (for example `license_usage`) append to the same list.
+- SQLite stores machine, agent, project, and permission JSON records, machine-token digests, and typed Crumbs, threads, mentions, approvals, and mutes. The hub writes those entities through to the store and reloads them on startup, so the thread exchange count survives a restart; startup still marks previously running agents stopped.
 
 ## Stack changes
 

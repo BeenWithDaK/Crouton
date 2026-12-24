@@ -397,6 +397,41 @@ impl CrumbsBus {
         self.approvals.values().collect()
     }
 
+    pub fn approval(&self, approval_id: &str) -> Option<&ApprovalRequest> {
+        self.approvals.get(approval_id)
+    }
+
+    /// Rebuilds threads, feed, mentions and pending approvals from persisted
+    /// state. Agents and permissions are restored separately.
+    pub fn restore(
+        &mut self,
+        threads: Vec<Thread>,
+        crumbs: Vec<Crumb>,
+        mentions: Vec<MentionNotification>,
+        approvals: Vec<ApprovalRequest>,
+    ) {
+        let mut messages: HashMap<String, Vec<Crumb>> = HashMap::new();
+        for crumb in &crumbs {
+            messages
+                .entry(crumb.thread_id.clone())
+                .or_default()
+                .push(crumb.clone());
+        }
+        self.threads.clear();
+        for mut thread in threads {
+            let messages = messages.remove(&thread.id).unwrap_or_default();
+            thread.exchange_count = thread.exchange_count.max(messages.len());
+            self.threads
+                .insert(thread.id.clone(), ThreadState { thread, messages });
+        }
+        self.feed = crumbs;
+        self.mentions = mentions;
+        self.approvals = approvals
+            .into_iter()
+            .map(|approval| (approval.id.clone(), approval))
+            .collect();
+    }
+
     fn exchange_count(&self, thread_id: &str) -> usize {
         self.threads
             .get(thread_id)
@@ -595,6 +630,50 @@ mod tests {
             })
         );
         assert!(bus.feed().is_empty());
+    }
+
+    #[test]
+    fn restore_rebuilds_threads_feed_mentions_and_approvals() {
+        let mut bus = bus(20);
+        assert!(matches!(
+            bus.send(
+                "red-fox",
+                "blue-heron",
+                "thread",
+                "hello @red-fox",
+                false,
+                3
+            ),
+            SendResult::Delivered(_)
+        ));
+        let SendResult::ApprovalRequired(approval) =
+            bus.send("red-fox", "blue-heron", "thread", "act", true, 4)
+        else {
+            panic!("cross-machine action should require approval");
+        };
+
+        let mut restored = CrumbsBus::new(20);
+        restored.restore(
+            bus.threads(),
+            bus.feed().to_vec(),
+            bus.mentions().to_vec(),
+            vec![approval.clone()],
+        );
+
+        assert_eq!(restored.feed().len(), 1);
+        assert_eq!(restored.thread_messages("thread").len(), 1);
+        let thread = restored
+            .thread("thread")
+            .expect("thread should be restored");
+        assert_eq!(thread.exchange_count, 1);
+        assert_eq!(restored.mentions().len(), 1);
+        assert_eq!(restored.approvals().len(), 1);
+        assert_eq!(
+            restored
+                .approval(&approval.id)
+                .map(|pending| &pending.crumb),
+            Some(&approval.crumb)
+        );
     }
 
     #[test]

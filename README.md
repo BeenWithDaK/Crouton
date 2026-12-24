@@ -10,9 +10,13 @@ This repository now has a Cargo workspace with:
 - `crouton-core`: domain types, an in-memory Crumbs bus, default-deny
   name-pair permissions, mentions, action approvals, thread exchange caps,
   and stopped-agent grouping.
-- `crouton-hub` and `crouton-daemon`: machine enrollment/heartbeats, local
-  SQLite records, Axum JSON/SSE endpoints, and an OpenCode server-mode process
-  adapter.
+- `crouton-store`: versioned SQLite migrations and the typed persistence API
+  for machines, agents, projects, permissions, Crumbs, threads, mentions,
+  approvals, and mutes.
+- `crouton-hub` and `crouton-daemon`: machine enrollment/heartbeats, Axum
+  JSON/SSE endpoints, and an OpenCode server-mode process adapter. The hub
+  writes Crumbs, threads, mentions, approvals, and mutes through to the store
+  and reloads them on startup.
 - `crouton-cli`: machine, agent, project, Crumb, and git config-sync commands.
 - `crouton-app`: an egui sidebar, projects, agent grouping/pinning, Crumbs
   inbox/chats, approvals, and human messages.
@@ -63,9 +67,10 @@ CROUTON_OPERATOR_TOKEN='the-same-long-random-token' crouton auth store-operator-
 ```
 
 The CLI and desktop app read it from that credential store (or from
-`CROUTON_OPERATOR_TOKEN` if set). Machine-token digests are stored in SQLite so
-enrolled machines can reconnect after a daemon restart; raw machine tokens stay
-in the platform credential store. Keep the enrollment and operator tokens out
+`CROUTON_OPERATOR_TOKEN` if set). Machine-token digests, Crumbs, threads,
+mentions, approvals, and mutes are stored in SQLite so they survive a daemon
+restart; raw machine tokens stay in the platform credential store. A database
+written by an earlier build is migrated in place on startup. Keep the enrollment and operator tokens out
 of source control. Machines enrolled before token-digest persistence was added
 must register again once to rotate and persist their token.
 
