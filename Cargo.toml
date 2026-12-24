@@ -6,6 +6,7 @@ members = [
     "crates/crouton-cli",
     "crates/crouton-app",
     "crates/crouton-config",
+    "crates/crouton-license",
 ]
 resolver = "2"
 
