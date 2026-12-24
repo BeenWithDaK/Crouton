@@ -617,10 +617,10 @@ dependencies = [
  "crouton-config",
  "crouton-core",
  "crouton-hub",
+ "crouton-store",
  "futures-util",
  "parking_lot",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
  "tokio",
@@ -632,6 +632,7 @@ name = "crouton-hub"
 version = "0.1.0"
 dependencies = [
  "crouton-core",
+ "crouton-store",
  "parking_lot",
  "serde",
  "sha2",
@@ -647,6 +648,19 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "crouton-store"
+version = "0.1.0"
+dependencies = [
+ "crouton-core",
+ "parking_lot",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

@@ -12,13 +12,12 @@ use axum::{
 };
 use crouton_core::{Agent, Machine, Permission, Project, SendResult, Timestamp};
 use crouton_hub::{Hub, HubError};
+use crouton_store::{Store, StoreError};
 use futures_util::stream;
-use parking_lot::Mutex;
-use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
-    path::{Path as FsPath, PathBuf},
+    path::Path as FsPath,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -40,25 +39,21 @@ impl AppState {
         db_path: impl AsRef<FsPath>,
         exchange_limit: usize,
     ) -> Result<Self, String> {
-        let store = Store::open(db_path)?;
-        let hub = Hub::with_exchange_limit(enrollment_token, exchange_limit);
-        hub.restore(
-            store.load("machines")?,
-            store.load("agents")?,
-            store.load("projects")?,
-            store.load("permissions")?,
-            store.load_machine_tokens()?,
-            unix_time(),
-        );
+        let store = Arc::new(Store::open(db_path).map_err(|error| error.to_string())?);
+        let hub = Hub::with_store(enrollment_token, exchange_limit, store.clone());
+        hub.restore_from_store(unix_time())
+            .map_err(|error| format!("{error:?}"))?;
         for agent in hub.agents() {
-            store.save("agents", &agent.id, &agent)?;
+            store
+                .upsert_agent(&agent)
+                .map_err(|error| error.to_string())?;
         }
         let processes =
             process::AgentProcesses::new().map_err(|error| format!("process manager: {error}"))?;
         let (updates, _) = broadcast::channel(128);
         Ok(Self {
             hub: Arc::new(hub),
-            store: Arc::new(store),
+            store,
             updates,
             processes: Arc::new(processes),
             operator_token: Arc::new(operator_token),
@@ -109,122 +104,6 @@ pub fn unix_time() -> Timestamp {
         .as_secs()
 }
 
-#[derive(Debug)]
-struct Store {
-    connection: Mutex<Connection>,
-}
-
-impl Store {
-    fn open(path: impl AsRef<FsPath>) -> Result<Self, String> {
-        let path: PathBuf = path.as_ref().to_owned();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let connection = Connection::open(path).map_err(|error| error.to_string())?;
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 CREATE TABLE IF NOT EXISTS machines (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    data TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS agents (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    data TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS projects (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    data TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS permissions (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    data TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS machine_tokens (
-                    machine_id TEXT PRIMARY KEY NOT NULL,
-                    digest TEXT NOT NULL
-                 );",
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
-            connection: Mutex::new(connection),
-        })
-    }
-
-    fn save<T: Serialize>(&self, table: &str, id: &str, value: &T) -> Result<(), String> {
-        let json = serde_json::to_string(value).map_err(|error| error.to_string())?;
-        let query = match table {
-            "machines" => "INSERT OR REPLACE INTO machines (id, data) VALUES (?1, ?2)",
-            "agents" => "INSERT OR REPLACE INTO agents (id, data) VALUES (?1, ?2)",
-            "projects" => "INSERT OR REPLACE INTO projects (id, data) VALUES (?1, ?2)",
-            "permissions" => "INSERT OR REPLACE INTO permissions (id, data) VALUES (?1, ?2)",
-            _ => return Err("unsupported storage table".to_owned()),
-        };
-        self.connection
-            .lock()
-            .execute(query, params![id, json])
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn remove(&self, table: &str, id: &str) -> Result<(), String> {
-        let query = match table {
-            "permissions" => "DELETE FROM permissions WHERE id = ?1",
-            _ => return Err("unsupported storage table".to_owned()),
-        };
-        self.connection
-            .lock()
-            .execute(query, params![id])
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn save_machine_token(&self, machine_id: &str, digest: &str) -> Result<(), String> {
-        self.connection
-            .lock()
-            .execute(
-                "INSERT OR REPLACE INTO machine_tokens (machine_id, digest) VALUES (?1, ?2)",
-                params![machine_id, digest],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn load_machine_tokens(&self) -> Result<Vec<(String, String)>, String> {
-        let connection = self.connection.lock();
-        let mut statement = connection
-            .prepare("SELECT machine_id, digest FROM machine_tokens")
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|error| error.to_string())?;
-        rows.map(|row| row.map_err(|error| error.to_string()))
-            .collect()
-    }
-
-    fn load<T: serde::de::DeserializeOwned>(&self, table: &str) -> Result<Vec<T>, String> {
-        let query = match table {
-            "machines" => "SELECT data FROM machines",
-            "agents" => "SELECT data FROM agents",
-            "projects" => "SELECT data FROM projects",
-            "permissions" => "SELECT data FROM permissions",
-            _ => return Err("unsupported storage table".to_owned()),
-        };
-        let connection = self.connection.lock();
-        let mut statement = connection
-            .prepare(query)
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|error| error.to_string())?;
-        rows.map(|row| {
-            let json = row.map_err(|error| error.to_string())?;
-            serde_json::from_str(&json).map_err(|error| error.to_string())
-        })
-        .collect()
-    }
-}
-
 #[derive(Serialize)]
 struct Health {
     status: &'static str,
@@ -273,8 +152,8 @@ async fn register_machine(
         .map_err(ApiError::from)?;
     state
         .store
-        .save("machines", &registration.machine.id, &registration.machine)
-        .map_err(ApiError::internal)?;
+        .upsert_machine(&registration.machine)
+        .map_err(storage_error)?;
     let token_digest = state
         .hub
         .machine_token_digest(&registration.machine.id)
@@ -282,7 +161,7 @@ async fn register_machine(
     state
         .store
         .save_machine_token(&registration.machine.id, &token_digest)
-        .map_err(ApiError::internal)?;
+        .map_err(storage_error)?;
     state.notify("machine", &registration.machine.id);
     Ok(Json(RegisterResponse {
         machine: registration.machine,
@@ -314,8 +193,8 @@ async fn heartbeat(
         .map_err(ApiError::from)?;
     state
         .store
-        .save("machines", &machine.id, &machine)
-        .map_err(ApiError::internal)?;
+        .upsert_machine(&machine)
+        .map_err(storage_error)?;
     state.notify("machine", &machine.id);
     Ok(Json(machine))
 }
@@ -369,16 +248,10 @@ async fn start_agent(
             .hub
             .stop_agent(&agent.id, unix_time())
             .map_err(ApiError::from)?;
-        state
-            .store
-            .save("agents", &stopped.id, &stopped)
-            .map_err(ApiError::internal)?;
+        state.store.upsert_agent(&stopped).map_err(storage_error)?;
         return Err(ApiError::new(StatusCode::BAD_GATEWAY, error));
     }
-    state
-        .store
-        .save("agents", &agent.id, &agent)
-        .map_err(ApiError::internal)?;
+    state.store.upsert_agent(&agent).map_err(storage_error)?;
     state.notify("agent", &agent.id);
     Ok(Json(agent))
 }
@@ -404,10 +277,7 @@ async fn stop_agent(
         .hub
         .stop_agent_on_machine(&agent_id, &input.machine_id, &input.machine_token, now)
         .map_err(ApiError::from)?;
-    state
-        .store
-        .save("agents", &agent.id, &agent)
-        .map_err(ApiError::internal)?;
+    state.store.upsert_agent(&agent).map_err(storage_error)?;
     state.notify("agent", &agent.id);
     if let Some(error) = process_error {
         return Err(ApiError::new(StatusCode::BAD_GATEWAY, error));
@@ -439,17 +309,11 @@ async fn restart_agent(
             .hub
             .stop_agent(&agent.id, now)
             .map_err(ApiError::from)?;
-        state
-            .store
-            .save("agents", &stopped.id, &stopped)
-            .map_err(ApiError::internal)?;
+        state.store.upsert_agent(&stopped).map_err(storage_error)?;
         state.notify("agent", &stopped.id);
         return Err(ApiError::new(StatusCode::BAD_GATEWAY, error));
     }
-    state
-        .store
-        .save("agents", &agent.id, &agent)
-        .map_err(ApiError::internal)?;
+    state.store.upsert_agent(&agent).map_err(storage_error)?;
     state.notify("agent", &agent.id);
     Ok(Json(agent))
 }
@@ -522,10 +386,7 @@ async fn pin_agent(
         .hub
         .set_agent_pinned(&agent_id, input.pinned)
         .map_err(ApiError::from)?;
-    state
-        .store
-        .save("agents", &agent.id, &agent)
-        .map_err(ApiError::internal)?;
+    state.store.upsert_agent(&agent).map_err(storage_error)?;
     state.notify("agent", &agent.id);
     Ok(Json(agent))
 }
@@ -552,8 +413,8 @@ async fn create_project(
     );
     state
         .store
-        .save("projects", &project.id, &project)
-        .map_err(ApiError::internal)?;
+        .upsert_project(&project)
+        .map_err(storage_error)?;
     state.notify("project", &project.id);
     Ok(Json(project))
 }
@@ -582,26 +443,20 @@ async fn set_permission(
     state
         .hub
         .set_permission(&input.sender, &input.recipient, input.allowed);
-    let permission_id = serde_json::to_string(&(&input.sender, &input.recipient))
-        .map_err(|error| ApiError::internal(error.to_string()))?;
     if input.allowed {
         state
             .store
-            .save(
-                "permissions",
-                &permission_id,
-                &Permission {
-                    sender: input.sender.clone(),
-                    recipient: input.recipient.clone(),
-                    allowed: true,
-                },
-            )
-            .map_err(ApiError::internal)?;
+            .upsert_permission(&Permission {
+                sender: input.sender.clone(),
+                recipient: input.recipient.clone(),
+                allowed: true,
+            })
+            .map_err(storage_error)?;
     } else {
         state
             .store
-            .remove("permissions", &permission_id)
-            .map_err(ApiError::internal)?;
+            .remove_permission(&input.sender, &input.recipient)
+            .map_err(storage_error)?;
     }
     state.notify("permission", &input.sender);
     Ok(StatusCode::NO_CONTENT)
@@ -652,10 +507,10 @@ async fn send_human_crumb(
     Json(input): Json<HumanCrumb>,
 ) -> Result<Json<SendResult>, ApiError> {
     require_operator(&headers, &state)?;
-    let result =
-        state
-            .hub
-            .send_human_crumb(&input.recipient, &input.thread_id, &input.body, unix_time());
+    let result = state
+        .hub
+        .send_human_crumb(&input.recipient, &input.thread_id, &input.body, unix_time())
+        .map_err(ApiError::from)?;
     state.notify("crumb", &input.thread_id);
     Ok(Json(result))
 }
@@ -707,6 +562,7 @@ async fn resolve_approval(
     let result = state
         .hub
         .resolve_approval(&approval_id, input.approved)
+        .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "approval not found"))?;
     state.notify("approval", &approval_id);
     Ok(Json(Some(result)))
@@ -746,7 +602,11 @@ async fn mute_thread(
     Json(input): Json<MuteThread>,
 ) -> Result<StatusCode, ApiError> {
     require_operator(&headers, &state)?;
-    if !state.hub.set_thread_muted(&thread_id, input.muted) {
+    if !state
+        .hub
+        .set_thread_muted(&thread_id, input.muted)
+        .map_err(ApiError::from)?
+    {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "thread not found"));
     }
     state.notify("thread", &thread_id);
@@ -826,9 +686,14 @@ impl From<HubError> for ApiError {
             }
             HubError::UnknownMachine | HubError::UnknownAgent => StatusCode::NOT_FOUND,
             HubError::DuplicateMachineName | HubError::DuplicateAgentName => StatusCode::CONFLICT,
+            HubError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, format!("{error:?}"))
     }
+}
+
+fn storage_error(error: StoreError) -> ApiError {
+    ApiError::internal(error.to_string())
 }
 
 impl IntoResponse for ApiError {
@@ -873,11 +738,10 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_store_persists_machine_agent_and_project_json() {
+    fn app_state_loads_persisted_records_on_startup() {
         let temp_dir = std::env::temp_dir().join(format!("crouton-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let path = temp_dir.join("state.sqlite3");
-        let store = Store::open(&path).unwrap();
         let machine = Machine {
             id: "machine-1".into(),
             name: "test-machine".into(),
@@ -885,19 +749,31 @@ mod tests {
             online: true,
             last_seen_at: 1,
         };
-        store.save("machines", &machine.id, &machine).unwrap();
-        let stored: String = store
-            .connection
-            .lock()
-            .query_row(
-                "SELECT data FROM machines WHERE id = ?1",
-                params![machine.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let decoded: Machine = serde_json::from_str(&stored).unwrap();
-        assert_eq!(decoded, machine);
-        drop(store);
+        let agent = Agent {
+            id: "agent-1".into(),
+            name: "red-fox".into(),
+            machine_id: "machine-1".into(),
+            project_id: None,
+            status: crouton_core::AgentStatus::Running,
+            stopped_at: None,
+            pinned: false,
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            store.upsert_machine(&machine).unwrap();
+            store.upsert_agent(&agent).unwrap();
+        }
+
+        let state =
+            AppState::new("enrollment".to_owned(), "operator".to_owned(), &path, 20).unwrap();
+        let machines = state.hub.machines(2);
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].id, machine.id);
+        let agents = state.hub.agents();
+        assert_eq!(agents.len(), 1);
+        // Startup marks previously running agents stopped, as before.
+        assert_eq!(agents[0].status, crouton_core::AgentStatus::Stopped);
+        drop(state);
         std::fs::remove_dir_all(temp_dir).unwrap();
     }
 
@@ -908,7 +784,7 @@ mod tests {
             .save_machine_token("machine-1", "hashed-token-value")
             .unwrap();
         assert_eq!(
-            store.load_machine_tokens().unwrap(),
+            store.list_machine_tokens().unwrap(),
             vec![("machine-1".to_owned(), "hashed-token-value".to_owned())]
         );
     }

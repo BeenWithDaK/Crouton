@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/crouton-core",
+    "crates/crouton-store",
     "crates/crouton-hub",
     "crates/crouton-daemon",
     "crates/crouton-cli",
@@ -29,3 +30,4 @@ futures-util = "=0.3.31"
 parking_lot = "=0.12.5"
 keyring = "=3.6.3"
 sha2 = "=0.10.9"
+thiserror = "=2.0.21"

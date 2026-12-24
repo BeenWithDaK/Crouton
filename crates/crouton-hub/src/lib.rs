@@ -4,9 +4,11 @@ use crouton_core::{
     Agent, AgentStatus, ApprovalRequest, CrumbsBus, Machine, MentionNotification, Permission,
     Project, SendResult, Thread, Timestamp,
 };
+use crouton_store::{CrumbState, Store, StoreError};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -23,6 +25,13 @@ pub enum HubError {
     DuplicateMachineName,
     DuplicateAgentName,
     UnknownAgent,
+    Storage(String),
+}
+
+impl From<StoreError> for HubError {
+    fn from(error: StoreError) -> Self {
+        Self::Storage(error.to_string())
+    }
 }
 
 #[derive(Debug)]
@@ -35,6 +44,7 @@ pub struct Hub {
     projects: Mutex<HashMap<String, Project>>,
     permissions: Mutex<HashSet<(String, String)>>,
     crumbs: Mutex<CrumbsBus>,
+    store: Option<Arc<Store>>,
 }
 
 impl Hub {
@@ -46,8 +56,22 @@ impl Hub {
     }
 
     pub fn with_exchange_limit(enrollment_token: impl Into<String>, exchange_limit: usize) -> Self {
+        Self::build(enrollment_token.into(), exchange_limit, None)
+    }
+
+    /// A hub that writes Crumbs, threads, mentions, approvals and mutes through
+    /// to `store` and can reload them with [`Hub::restore_from_store`].
+    pub fn with_store(
+        enrollment_token: impl Into<String>,
+        exchange_limit: usize,
+        store: Arc<Store>,
+    ) -> Self {
+        Self::build(enrollment_token.into(), exchange_limit, Some(store))
+    }
+
+    fn build(enrollment_token: String, exchange_limit: usize, store: Option<Arc<Store>>) -> Self {
         Self {
-            enrollment_token: enrollment_token.into(),
+            enrollment_token,
             offline_after_secs: 30,
             machines: Mutex::new(HashMap::new()),
             machine_tokens: Mutex::new(HashMap::new()),
@@ -55,6 +79,7 @@ impl Hub {
             projects: Mutex::new(HashMap::new()),
             permissions: Mutex::new(HashSet::new()),
             crumbs: Mutex::new(CrumbsBus::new(exchange_limit)),
+            store,
         }
     }
 
@@ -101,6 +126,31 @@ impl Hub {
                 permissions_map.insert((permission.sender, permission.recipient));
             }
         }
+    }
+
+    /// Loads every persisted entity back into the hub. Machines, agents,
+    /// projects, permissions and machine tokens come from the attached store,
+    /// and so do threads, delivered Crumbs, mentions and pending approvals.
+    pub fn restore_from_store(&self, now: Timestamp) -> Result<(), HubError> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| HubError::Storage("hub has no attached store".to_owned()))?;
+        self.restore(
+            store.list_machines()?,
+            store.list_agents()?,
+            store.list_projects()?,
+            store.list_permissions()?,
+            store.list_machine_tokens()?,
+            now,
+        );
+        self.crumbs.lock().restore(
+            store.list_threads()?,
+            store.list_crumbs()?,
+            store.list_mentions()?,
+            store.list_pending_approvals()?,
+        );
+        Ok(())
     }
 
     pub fn register_machine(
@@ -392,10 +442,20 @@ impl Hub {
         body: &str,
         is_action: bool,
         now: Timestamp,
-    ) -> SendResult {
-        self.crumbs
-            .lock()
-            .send(sender, recipient, thread_id, body, is_action, now)
+    ) -> Result<SendResult, HubError> {
+        let (result, mentions) = {
+            let mut bus = self.crumbs.lock();
+            let known_mentions = bus.mentions().len();
+            let result = bus.send(sender, recipient, thread_id, body, is_action, now);
+            let mentions = bus
+                .mentions()
+                .get(known_mentions..)
+                .unwrap_or_default()
+                .to_vec();
+            (result, mentions)
+        };
+        self.persist_send(&result, &mentions)?;
+        Ok(result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -421,9 +481,9 @@ impl Hub {
         if !owns_sender {
             return Err(HubError::UnknownAgent);
         }
-        let result = self.send_crumb(sender, recipient, thread_id, body, is_action, now);
+        let result = self.send_crumb(sender, recipient, thread_id, body, is_action, now)?;
         if matches!(&result, SendResult::Delivered(_)) {
-            self.set_thread_project_from_agents(thread_id, sender, Some(recipient));
+            self.set_thread_project_from_agents(thread_id, sender, Some(recipient))?;
         }
         Ok(result)
     }
@@ -434,28 +494,55 @@ impl Hub {
         thread_id: &str,
         body: &str,
         now: Timestamp,
-    ) -> SendResult {
+    ) -> Result<SendResult, HubError> {
         self.refresh_connectivity(now);
-        let result = self
-            .crumbs
-            .lock()
-            .send_human(recipient, thread_id, body, now);
+        let (result, mentions) = {
+            let mut bus = self.crumbs.lock();
+            let known_mentions = bus.mentions().len();
+            let result = bus.send_human(recipient, thread_id, body, now);
+            let mentions = bus
+                .mentions()
+                .get(known_mentions..)
+                .unwrap_or_default()
+                .to_vec();
+            (result, mentions)
+        };
+        self.persist_send(&result, &mentions)?;
         if matches!(&result, SendResult::Delivered(_)) {
-            self.set_thread_project_from_agents(thread_id, "human", Some(recipient));
+            self.set_thread_project_from_agents(thread_id, "human", Some(recipient))?;
         }
-        result
+        Ok(result)
     }
 
-    pub fn resolve_approval(&self, approval_id: &str, approved: bool) -> Option<SendResult> {
-        let result = self.crumbs.lock().resolve_approval(approval_id, approved)?;
+    pub fn resolve_approval(
+        &self,
+        approval_id: &str,
+        approved: bool,
+    ) -> Result<Option<SendResult>, HubError> {
+        let pending = self.crumbs.lock().approval(approval_id).cloned();
+        let (result, mentions) = {
+            let mut bus = self.crumbs.lock();
+            let known_mentions = bus.mentions().len();
+            let result = bus.resolve_approval(approval_id, approved);
+            let mentions = bus
+                .mentions()
+                .get(known_mentions..)
+                .unwrap_or_default()
+                .to_vec();
+            (result, mentions)
+        };
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        self.persist_approval_resolution(&result, pending.as_ref(), &mentions, approval_id)?;
         if let SendResult::Delivered(crumb) = &result {
             self.set_thread_project_from_agents(
                 &crumb.thread_id,
                 &crumb.sender,
                 crumb.recipient.as_deref(),
-            );
+            )?;
         }
-        Some(result)
+        Ok(Some(result))
     }
 
     pub fn approvals(&self) -> Vec<ApprovalRequest> {
@@ -491,8 +578,12 @@ impl Hub {
         self.crumbs.lock().thread_messages(thread_id).to_vec()
     }
 
-    pub fn set_thread_muted(&self, thread_id: &str, muted: bool) -> bool {
-        self.crumbs.lock().set_thread_muted(thread_id, muted)
+    pub fn set_thread_muted(&self, thread_id: &str, muted: bool) -> Result<bool, HubError> {
+        let updated = self.crumbs.lock().set_thread_muted(thread_id, muted);
+        if updated && let Some(store) = self.store.as_ref() {
+            store.set_mute(thread_id, muted)?;
+        }
+        Ok(updated)
     }
 
     fn authenticate_machine(&self, machine_id: &str, token: &str) -> Result<(), HubError> {
@@ -575,21 +666,72 @@ impl Hub {
         thread_id: &str,
         sender: &str,
         recipient: Option<&str>,
-    ) {
-        let agents = self.agents.lock();
-        let project_id = agents
-            .values()
-            .find(|agent| agent.name == sender)
-            .and_then(|agent| agent.project_id.clone())
-            .or_else(|| {
-                recipient.and_then(|recipient| {
-                    agents
-                        .values()
-                        .find(|agent| agent.name == recipient)
-                        .and_then(|agent| agent.project_id.clone())
+    ) -> Result<(), HubError> {
+        let project_id = {
+            let agents = self.agents.lock();
+            agents
+                .values()
+                .find(|agent| agent.name == sender)
+                .and_then(|agent| agent.project_id.clone())
+                .or_else(|| {
+                    recipient.and_then(|recipient| {
+                        agents
+                            .values()
+                            .find(|agent| agent.name == recipient)
+                            .and_then(|agent| agent.project_id.clone())
+                    })
                 })
-            });
-        self.crumbs.lock().set_thread_project(thread_id, project_id);
+        };
+        let thread = {
+            let mut bus = self.crumbs.lock();
+            bus.set_thread_project(thread_id, project_id);
+            bus.thread(thread_id).cloned()
+        };
+        if let (Some(store), Some(thread)) = (self.store.as_ref(), thread) {
+            store.upsert_thread(&thread)?;
+        }
+        Ok(())
+    }
+
+    fn persist_send(
+        &self,
+        result: &SendResult,
+        mentions: &[MentionNotification],
+    ) -> Result<(), HubError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        match result {
+            SendResult::Delivered(crumb) => {
+                store.insert_crumb(crumb, CrumbState::Delivered)?;
+                for mention in mentions {
+                    store.insert_mention(mention)?;
+                }
+            }
+            SendResult::ApprovalRequired(approval) => store.insert_approval(approval)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn persist_approval_resolution(
+        &self,
+        result: &SendResult,
+        pending: Option<&ApprovalRequest>,
+        mentions: &[MentionNotification],
+        approval_id: &str,
+    ) -> Result<(), HubError> {
+        self.persist_send(result, mentions)?;
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        if !matches!(result, SendResult::Delivered(_))
+            && let Some(pending) = pending
+        {
+            store.delete_crumb(&pending.crumb.id)?;
+        }
+        store.delete_approval(approval_id)?;
+        Ok(())
     }
 }
 
