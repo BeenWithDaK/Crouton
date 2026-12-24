@@ -618,6 +618,7 @@ dependencies = [
  "crouton-core",
  "crouton-hub",
  "futures-util",
+ "parking_lot",
  "reqwest",
  "rusqlite",
  "serde",
@@ -631,6 +632,7 @@ name = "crouton-hub"
 version = "0.1.0"
 dependencies = [
  "crouton-core",
+ "parking_lot",
  "serde",
  "sha2",
  "uuid",
