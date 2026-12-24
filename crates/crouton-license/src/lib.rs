@@ -93,7 +93,7 @@ impl fmt::Display for LicenseStatus {
             Self::Trial {
                 reason: TrialReason::NoFile,
                 ..
-            } => write!(f, "Running in free trial ({}).", TRIAL_LIMITS),
+            } => write!(f, "Running in free trial ({TRIAL_LIMITS})."),
             Self::Trial {
                 path,
                 reason: TrialReason::Invalid(error),
@@ -320,6 +320,15 @@ struct Payload {
     order_ref: Option<String>,
 }
 
+/// Just enough of the payload to select a key before the signature is checked.
+///
+/// The key id is not authenticated by itself, but it only picks which public
+/// key to test; a tampered key id can at most cause a signature failure.
+#[derive(Debug, Deserialize)]
+struct PayloadKeyId {
+    key_id: String,
+}
+
 /// Distinguishes an absent field (`None`) from an explicit `null` (`Some(None)`).
 fn present<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
 where
@@ -338,14 +347,15 @@ pub fn verify(
     keys: &[(&str, [u8; 32])],
 ) -> Result<License, LicenseError> {
     let (payload_bytes, signature_bytes) = decode_block(text)?;
-    let payload: Payload = serde_json::from_slice(&payload_bytes)
+
+    let key_id: PayloadKeyId = serde_json::from_slice(&payload_bytes)
         .map_err(|error| LicenseError::Malformed(format!("payload json: {error}")))?;
 
     let key = keys
         .iter()
-        .find(|(id, _)| *id == payload.key_id)
+        .find(|(id, _)| *id == key_id.key_id)
         .map(|(_, key)| key)
-        .ok_or_else(|| LicenseError::UnknownKey(payload.key_id.clone()))?;
+        .ok_or(LicenseError::UnknownKey(key_id.key_id))?;
 
     let verifying_key = VerifyingKey::from_bytes(key).map_err(|_| LicenseError::BadSignature)?;
     let signature =
@@ -353,6 +363,10 @@ pub fn verify(
     verifying_key
         .verify_strict(&payload_bytes, &signature)
         .map_err(|_| LicenseError::BadSignature)?;
+
+    // Only authenticated bytes are deserialized into the full payload.
+    let payload: Payload = serde_json::from_slice(&payload_bytes)
+        .map_err(|error| LicenseError::Malformed(format!("payload json: {error}")))?;
 
     if payload.format != LICENSE_FORMAT {
         return Err(LicenseError::Unsupported(format!(
@@ -412,6 +426,24 @@ pub fn load_from_path(path: &Path, now_unix: i64) -> LicenseStatus {
         path: path.to_path_buf(),
         reason,
     };
+
+    // Reject oversized files from metadata so they are never read into memory.
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > MAX_LICENSE_BYTES as u64 => {
+            return trial(TrialReason::Invalid(LicenseError::Malformed(format!(
+                "file is larger than {MAX_LICENSE_BYTES} bytes"
+            ))));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return trial(TrialReason::NoFile);
+        }
+        Err(error) => {
+            return trial(TrialReason::Invalid(LicenseError::Malformed(format!(
+                "cannot stat file: {error}"
+            ))));
+        }
+    }
 
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -841,6 +873,45 @@ mod tests {
             status.to_string(),
             "Running in free trial (2 machines, 2 agents, 50 messages)."
         );
+    }
+
+    #[test]
+    fn oversized_file_is_rejected_before_reading() {
+        let path = temp_dir("oversized").join("crouton.lic");
+        std::fs::write(&path, "A".repeat(MAX_LICENSE_BYTES + 1)).expect("write license");
+
+        let status = load_from_path(&path, ISSUED_AT);
+
+        let LicenseStatus::Trial {
+            reason: TrialReason::Invalid(LicenseError::Malformed(message)),
+            ..
+        } = status
+        else {
+            panic!("expected malformed trial, got {status:?}");
+        };
+        assert!(
+            message.contains("larger than"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn signature_is_verified_before_payload_fields_are_parsed() {
+        let keys = trusted(SEED);
+        let incomplete = r#"{"key_id":"k1"}"#;
+
+        // Valid JSON carrying only a key id, but signed by a key we do not trust:
+        // the signature check runs before the missing fields are reported.
+        assert_eq!(
+            verify(&block_for(incomplete, OTHER_SEED), ISSUED_AT, &keys).expect_err("rejects"),
+            LicenseError::BadSignature
+        );
+
+        // The same bytes signed correctly fail later, while parsing the payload.
+        assert!(matches!(
+            verify(&block_for(incomplete, SEED), ISSUED_AT, &keys),
+            Err(LicenseError::Malformed(_))
+        ));
     }
 
     #[test]
