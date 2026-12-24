@@ -507,8 +507,8 @@ fn sync(command: SyncCommand) -> Result<(), String> {
     match command {
         SyncCommand::Status => {
             let overlay = crouton_config::ensure_overlay(&repo)?;
-            print!("Repository: {}\n", repo.display());
-            print!("Overlay: {}\n", overlay.display());
+            println!("Repository: {}", repo.display());
+            println!("Overlay: {}", overlay.display());
             let status = git_status(&repo)?;
             if status.trim().is_empty() {
                 println!("Working tree clean");

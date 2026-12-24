@@ -398,6 +398,7 @@ impl Hub {
             .send(sender, recipient, thread_id, body, is_action, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_crumb_from_machine(
         &self,
         machine_id: &str,

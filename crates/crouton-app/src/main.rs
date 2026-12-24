@@ -159,11 +159,9 @@ impl CroutonApp {
                                 .send();
                             if let Ok(output) =
                                 result.and_then(|response| response.error_for_status())
+                                && let Ok(output) = output.json::<Value>()
                             {
-                                if let Ok(output) = output.json::<Value>() {
-                                    let _ =
-                                        sender.send(UiMessage::Output(agent.id.clone(), output));
-                                }
+                                let _ = sender.send(UiMessage::Output(agent.id.clone(), output));
                             }
                         }
                         if sender.send(UiMessage::Snapshot(snapshot)).is_err() {
@@ -444,35 +442,34 @@ impl CroutonApp {
                     );
                 }
             });
-        if ui.button("Start").clicked() {
-            if let Some(machine_id) = self.new_agent_machine.clone() {
-                if let Ok(token) = machine_token(&machine_id) {
-                    let project_id = self.selected_project.clone();
-                    let directory = project_id.as_ref().and_then(|project_id| {
-                        self.projects
-                            .iter()
-                            .find(|project| &project.id == project_id)
-                            .and_then(|project| project.default_directory.clone())
-                    });
-                    self.send_json(
-                        reqwest::Method::POST,
-                        "/api/agents".to_owned(),
-                        json!({
-                            "machine_id": machine_id,
-                            "machine_token": token,
-                            "name": if self.new_agent_name.trim().is_empty() {
-                                None
-                            } else {
-                                Some(self.new_agent_name.trim())
-                            },
-                            "project_id": project_id,
-                            "directory": directory,
-                        }),
-                    );
-                    self.new_agent_name.clear();
-                    self.show_new_agent = false;
-                }
-            }
+        if ui.button("Start").clicked()
+            && let Some(machine_id) = self.new_agent_machine.clone()
+            && let Ok(token) = machine_token(&machine_id)
+        {
+            let project_id = self.selected_project.clone();
+            let directory = project_id.as_ref().and_then(|project_id| {
+                self.projects
+                    .iter()
+                    .find(|project| &project.id == project_id)
+                    .and_then(|project| project.default_directory.clone())
+            });
+            self.send_json(
+                reqwest::Method::POST,
+                "/api/agents".to_owned(),
+                json!({
+                    "machine_id": machine_id,
+                    "machine_token": token,
+                    "name": if self.new_agent_name.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.new_agent_name.trim())
+                    },
+                    "project_id": project_id,
+                    "directory": directory,
+                }),
+            );
+            self.new_agent_name.clear();
+            self.show_new_agent = false;
         }
     }
 
@@ -698,18 +695,19 @@ impl CroutonApp {
                         crumb.exchange,
                         self.exchange_limit
                     ));
-                    if let Some(recipient) = &crumb.recipient {
-                        if crumb.sender != "human" && ui.small_button("Revoke pair").clicked() {
-                            self.send_json(
-                                reqwest::Method::PUT,
-                                "/api/permissions".to_owned(),
-                                json!({
-                                    "sender": crumb.sender,
-                                    "recipient": recipient,
-                                    "allowed": false,
-                                }),
-                            );
-                        }
+                    if let Some(recipient) = &crumb.recipient
+                        && crumb.sender != "human"
+                        && ui.small_button("Revoke pair").clicked()
+                    {
+                        self.send_json(
+                            reqwest::Method::PUT,
+                            "/api/permissions".to_owned(),
+                            json!({
+                                "sender": crumb.sender,
+                                "recipient": recipient,
+                                "allowed": false,
+                            }),
+                        );
                     }
                 });
                 ui.label(&crumb.body);
@@ -925,10 +923,10 @@ fn status_label(status: &AgentStatus) -> &'static str {
 
 fn color_from_hex(hex: &str) -> Color32 {
     let hex = hex.trim_start_matches('#');
-    if hex.len() == 6 {
-        if let Ok(value) = u32::from_str_radix(hex, 16) {
-            return Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8);
-        }
+    if hex.len() == 6
+        && let Ok(value) = u32::from_str_radix(hex, 16)
+    {
+        return Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8);
     }
     tokens::ACCENT
 }
