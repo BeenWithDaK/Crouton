@@ -11,6 +11,7 @@ crouton-core = { path = "../crouton-core" }
 crouton-config = { path = "../crouton-config" }
 crouton-hub = { path = "../crouton-hub" }
 futures-util.workspace = true
+parking_lot.workspace = true
 rusqlite.workspace = true
 reqwest.workspace = true
 serde.workspace = true
