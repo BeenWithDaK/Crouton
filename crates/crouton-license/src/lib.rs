@@ -295,29 +295,89 @@ pub enum LicenseError {
 }
 
 /// Wire representation of the payload. Unknown fields are ignored.
+///
+/// This is the single definition shared by the signer and the verifier, so
+/// both sides of the format cannot drift. The `signing` feature adds
+/// serialization and [`LicensePayload::new`].
 #[derive(Debug, Deserialize)]
-struct Payload {
-    format: u32,
-    key_id: String,
-    license_id: String,
-    product: String,
-    tier: String,
-    licensee_name: String,
-    #[serde(default)]
-    licensee_email: Option<String>,
-    issued_at: i64,
-    #[serde(default)]
-    expires_at: Option<i64>,
-    #[serde(default)]
-    updates_until: Option<i64>,
-    #[serde(default, deserialize_with = "present")]
-    max_machines: Option<Option<u64>>,
-    #[serde(default, deserialize_with = "present")]
-    max_agents: Option<Option<u64>>,
-    #[serde(default, deserialize_with = "present")]
-    max_messages: Option<Option<u64>>,
-    #[serde(default)]
-    order_ref: Option<String>,
+#[cfg_attr(feature = "signing", derive(serde::Serialize))]
+pub struct LicensePayload {
+    /// Payload format version; always `1`.
+    pub format: u32,
+    /// Identifier of the signing key.
+    pub key_id: String,
+    /// Identifier of the license.
+    pub license_id: String,
+    /// Product name; always `crouton`.
+    pub product: String,
+    /// Purchased edition, `individual` or `team`.
+    pub tier: String,
+    /// Name the license is issued to.
+    pub licensee_name: String,
+    /// Optional contact address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licensee_email: Option<String>,
+    /// Issue time in Unix seconds.
+    pub issued_at: i64,
+    /// Expiry time in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// End of the update window in Unix seconds. Informational only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates_until: Option<i64>,
+    /// Machine cap; `None` uses the tier default, `Some(None)` is unlimited.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_machines: Option<Option<u64>>,
+    /// Agent cap; `None` uses the tier default, `Some(None)` is unlimited.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_agents: Option<Option<u64>>,
+    /// Message cap; `None` uses the tier default, `Some(None)` is unlimited.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_messages: Option<Option<u64>>,
+    /// Optional order reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_ref: Option<String>,
+}
+
+#[cfg(feature = "signing")]
+impl LicensePayload {
+    /// Builds a payload with the current format, product, and tier defaults.
+    pub fn new(
+        key_id: impl Into<String>,
+        license_id: impl Into<String>,
+        tier: Tier,
+        licensee_name: impl Into<String>,
+        issued_at: i64,
+    ) -> Self {
+        Self {
+            format: LICENSE_FORMAT,
+            key_id: key_id.into(),
+            license_id: license_id.into(),
+            product: PRODUCT.to_owned(),
+            tier: tier.as_str().to_owned(),
+            licensee_name: licensee_name.into(),
+            licensee_email: None,
+            issued_at,
+            expires_at: None,
+            updates_until: None,
+            max_machines: None,
+            max_agents: None,
+            max_messages: None,
+            order_ref: None,
+        }
+    }
 }
 
 /// Just enough of the payload to select a key before the signature is checked.
@@ -365,7 +425,7 @@ pub fn verify(
         .map_err(|_| LicenseError::BadSignature)?;
 
     // Only authenticated bytes are deserialized into the full payload.
-    let payload: Payload = serde_json::from_slice(&payload_bytes)
+    let payload: LicensePayload = serde_json::from_slice(&payload_bytes)
         .map_err(|error| LicenseError::Malformed(format!("payload json: {error}")))?;
 
     if payload.format != LICENSE_FORMAT {
@@ -416,6 +476,18 @@ pub fn verify(
 /// Verifies a license block against [`TRUSTED_KEYS`].
 pub fn verify_embedded(text: &str, now_unix: i64) -> Result<License, LicenseError> {
     verify(text, now_unix, TRUSTED_KEYS)
+}
+
+/// Returns the key id named by a license block without checking its signature.
+///
+/// The key id only selects which public key to test, so it is safe to read
+/// before verification. Callers that hold a raw public key with no key id of
+/// its own use this to pair the two.
+pub fn key_id_of(text: &str) -> Result<String, LicenseError> {
+    let (payload_bytes, _) = decode_block(text)?;
+    let payload: PayloadKeyId = serde_json::from_slice(&payload_bytes)
+        .map_err(|error| LicenseError::Malformed(format!("payload json: {error}")))?;
+    Ok(payload.key_id)
 }
 
 /// Loads and verifies the license at `path`.
@@ -557,6 +629,20 @@ pub fn sign_payload(payload_json: &[u8], key: &ed25519_dalek::SigningKey) -> Str
     }
     block.push_str("-----END CROUTON LICENSE-----\n");
     block
+}
+
+/// Serializes a payload and returns the signed, armored license block.
+///
+/// The payload is serialized exactly once and the signature covers those exact
+/// bytes, matching what [`verify`] checks. This exists for the offline signer.
+#[cfg(feature = "signing")]
+pub fn sign_license(
+    payload: &LicensePayload,
+    key: &ed25519_dalek::SigningKey,
+) -> Result<String, LicenseError> {
+    let payload_json = serde_json::to_vec(payload)
+        .map_err(|error| LicenseError::Malformed(format!("payload json: {error}")))?;
+    Ok(sign_payload(&payload_json, key))
 }
 
 /// Formats Unix seconds as `YYYY-MM-DD` (UTC), clamped to years 1..=9999.

@@ -1,2 +1,8 @@
 /target/
 .DS_Store
+
+# Crouton license signing keys and issued licenses
+*.private.key
+*.crouton.lic
+license-ledger*.csv
+signing-keys/
