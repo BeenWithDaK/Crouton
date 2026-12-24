@@ -427,8 +427,15 @@ pub fn load_from_path(path: &Path, now_unix: i64) -> LicenseStatus {
         reason,
     };
 
-    // Reject oversized files from metadata so they are never read into memory.
+    // Reject anything that is not a regular file before reading, so a
+    // directory or FIFO cannot hang or confuse the load. Oversized files are
+    // rejected from metadata too, so they are never read into memory.
     match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return trial(TrialReason::Invalid(LicenseError::Malformed(
+                "path is not a regular file".to_owned(),
+            )));
+        }
         Ok(metadata) if metadata.len() > MAX_LICENSE_BYTES as u64 => {
             return trial(TrialReason::Invalid(LicenseError::Malformed(format!(
                 "file is larger than {MAX_LICENSE_BYTES} bytes"
@@ -891,6 +898,25 @@ mod tests {
         };
         assert!(
             message.contains("larger than"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn directory_path_is_rejected_before_reading() {
+        let path = temp_dir("directory");
+
+        let status = load_from_path(&path, ISSUED_AT);
+
+        let LicenseStatus::Trial {
+            reason: TrialReason::Invalid(LicenseError::Malformed(message)),
+            ..
+        } = status
+        else {
+            panic!("expected malformed trial, got {status:?}");
+        };
+        assert!(
+            message.contains("not a regular file"),
             "unexpected message: {message}"
         );
     }
