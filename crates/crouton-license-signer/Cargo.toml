@@ -1,0 +1,19 @@
+[package]
+name = "crouton-license-signer"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Offline Ed25519 license signer for Crouton"
+publish = false
+
+[dependencies]
+base64 = "=0.22.1"
+clap.workspace = true
+crouton-license = { path = "../crouton-license", features = ["signing"] }
+ed25519-dalek = { version = "=2.1.1", features = ["rand_core"] }
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.15.0"
