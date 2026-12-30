@@ -84,9 +84,12 @@ crouton --server http://127.0.0.1:7400 agent start \
   --machine-id MACHINE_ID --name brave-otter
 ```
 
-Machine tokens are saved through the platform credential store. On Linux
-development/testing, `CROUTON_MACHINE_TOKEN` can be used when a Secret Service
-is unavailable. Agent start requires `opencode` on `PATH`.
+Machine tokens are saved through the platform credential store: macOS Keychain,
+or on Linux the Secret Service with a keyutils cache. On a headless Linux host
+with no Secret Service the token falls back to `~/.config/crouton/secrets.json`
+(0600, in a 0700 directory); set `CROUTON_CONFIG_DIR` to relocate it or
+`CROUTON_SECRET_BACKEND=file` to force the file store. `CROUTON_MACHINE_TOKEN`
+still overrides both. Agent start requires `opencode` on `PATH`.
 
 The current CLI also provides `agent list|stop|restart|prompt|output`, `project
 list|create`, and `crumb allow|revoke|send|human|feed|mentions|approvals|approve

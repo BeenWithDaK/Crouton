@@ -1,5 +1,8 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs,
     io::Write,
@@ -11,22 +14,21 @@ use uuid::Uuid;
 const KEYCHAIN_SERVICE: &str = "com.crouton.machine-token";
 const OPERATOR_TOKEN_SERVICE: &str = "com.crouton.operator-token";
 const OPENCODE_SECRET_SERVICE: &str = "com.crouton.opencode-secret";
+const SECRETS_FILE_NAME: &str = "secrets.json";
+const CONFIG_DIR_ENV: &str = "CROUTON_CONFIG_DIR";
+const SECRET_BACKEND_ENV: &str = "CROUTON_SECRET_BACKEND";
+
+type SecretMap = BTreeMap<String, BTreeMap<String, String>>;
 
 pub fn store_machine_token(machine_id: &str, token: &str) -> Result<(), String> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, machine_id)
-        .map_err(|error| error.to_string())?
-        .set_password(token)
-        .map_err(|error| error.to_string())
+    store_secret(KEYCHAIN_SERVICE, machine_id, token)
 }
 
 pub fn machine_token(machine_id: &str) -> Result<String, String> {
     if let Ok(token) = std::env::var("CROUTON_MACHINE_TOKEN") {
         return Ok(token);
     }
-    keyring::Entry::new(KEYCHAIN_SERVICE, machine_id)
-        .map_err(|error| error.to_string())?
-        .get_password()
-        .map_err(|error| error.to_string())
+    load_secret(KEYCHAIN_SERVICE, machine_id)
 }
 
 pub fn operator_token() -> Result<String, String> {
@@ -35,34 +37,202 @@ pub fn operator_token() -> Result<String, String> {
     {
         return Ok(token);
     }
-    keyring::Entry::new(OPERATOR_TOKEN_SERVICE, "default")
-        .map_err(|error| error.to_string())?
-        .get_password()
-        .and_then(|token| {
-            if token.trim().is_empty() {
-                Err(keyring::Error::NoEntry)
-            } else {
-                Ok(token)
-            }
-        })
-        .map_err(|error| error.to_string())
+    let token = load_secret(OPERATOR_TOKEN_SERVICE, "default")?;
+    if token.trim().is_empty() {
+        return Err(keyring::Error::NoEntry.to_string());
+    }
+    Ok(token)
 }
 
 pub fn store_operator_token(token: &str) -> Result<(), String> {
     if token.trim().is_empty() {
         return Err("operator token cannot be empty".to_owned());
     }
-    keyring::Entry::new(OPERATOR_TOKEN_SERVICE, "default")
-        .map_err(|error| error.to_string())?
-        .set_password(token)
-        .map_err(|error| error.to_string())
+    store_secret(OPERATOR_TOKEN_SERVICE, "default", token)
 }
 
 pub fn resolve_secret(name: &str) -> Result<String, String> {
-    keyring::Entry::new(OPENCODE_SECRET_SERVICE, name)
-        .map_err(|error| error.to_string())?
-        .get_password()
-        .map_err(|error| error.to_string())
+    load_secret(OPENCODE_SECRET_SERVICE, name)
+}
+
+fn store_secret(service: &str, account: &str, secret: &str) -> Result<(), String> {
+    if file_backend_requested() {
+        return file_store_set(&secrets_path()?, service, account, secret);
+    }
+    match keyring::Entry::new(service, account).and_then(|entry| entry.set_password(secret)) {
+        Ok(()) => Ok(()),
+        Err(error) if backend_unavailable(&error) => {
+            file_store_set(&secrets_path()?, service, account, secret)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn load_secret(service: &str, account: &str) -> Result<String, String> {
+    if file_backend_requested() {
+        return file_store_get(&secrets_path()?, service, account);
+    }
+    match keyring::Entry::new(service, account).and_then(|entry| entry.get_password()) {
+        Ok(secret) => Ok(secret),
+        Err(error) if backend_unavailable(&error) => {
+            file_store_get(&secrets_path()?, service, account)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn backend_unavailable(error: &keyring::Error) -> bool {
+    // Only Linux has a supported headless case with no Secret Service; elsewhere a
+    // backend failure should surface rather than downgrade secrets to a plain file.
+    cfg!(target_os = "linux")
+        && matches!(
+            error,
+            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
+        )
+}
+
+fn file_backend_requested() -> bool {
+    std::env::var(SECRET_BACKEND_ENV).is_ok_and(|backend| backend.eq_ignore_ascii_case("file"))
+}
+
+fn config_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir).join("crouton"));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .ok_or_else(|| format!("set {CONFIG_DIR_ENV} or HOME to locate the crouton config dir"))?;
+    Ok(PathBuf::from(home).join(".config").join("crouton"))
+}
+
+fn secrets_path() -> Result<PathBuf, String> {
+    Ok(config_dir()?.join(SECRETS_FILE_NAME))
+}
+
+fn file_store_set(path: &Path, service: &str, account: &str, secret: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "invalid secrets file path".to_owned())?;
+    create_private_dir(parent)?;
+    let _lock = lock_secrets(path)?;
+    let mut secrets = read_secrets(path)?;
+    secrets
+        .entry(service.to_owned())
+        .or_default()
+        .insert(account.to_owned(), secret.to_owned());
+    write_secrets(path, &secrets)
+}
+
+// Held across the whole read-modify-write so concurrent writers cannot drop each
+// other's entries; the advisory lock is released when the returned file drops.
+fn lock_secrets(path: &Path) -> Result<fs::File, String> {
+    let lock_path = lock_path(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|error| format!("{}: {error}", lock_path.display()))?;
+    fs4::FileExt::lock(&file).map_err(|error| format!("{}: {error}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+fn file_store_get(path: &Path, service: &str, account: &str) -> Result<String, String> {
+    read_secrets(path)?
+        .get(service)
+        .and_then(|accounts| accounts.get(account))
+        .cloned()
+        .ok_or_else(|| keyring::Error::NoEntry.to_string())
+}
+
+fn read_secrets(path: &Path) -> Result<SecretMap, String> {
+    match fs::read(path) {
+        Ok(contents) => serde_json::from_slice(&contents)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SecretMap::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn write_secrets(path: &Path, secrets: &SecretMap) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "invalid secrets file path".to_owned())?;
+    let contents = serde_json::to_vec_pretty(secrets).map_err(|error| error.to_string())?;
+    let temp = temp_path(path, parent);
+    create_private_file(&temp, &contents)?;
+    fs::rename(&temp, path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        error.to_string()
+    })
+}
+
+fn temp_path(path: &Path, parent: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    parent.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()))
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    // create_new fails on an existing path, including a symlink, so a planted
+    // link cannot redirect the secrets to another file.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+    }
+    if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 pub fn config_repo() -> Result<PathBuf, String> {
@@ -457,5 +627,214 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert!(findings[0].contains("opencode.json:password"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn temp_config_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "crouton-secrets-{}-{nanos}-{label}",
+            std::process::id()
+        ))
+    }
+
+    fn secret_helper_command(dir: &Path, action: &str) -> Command {
+        let exe = std::env::current_exe().unwrap();
+        let mut command = Command::new(exe);
+        command
+            .args([
+                "--exact",
+                "tests::secret_file_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CONFIG_DIR_ENV, dir)
+            .env(SECRET_BACKEND_ENV, "file")
+            .env("CROUTON_TEST_SECRET_ACTION", action)
+            .env("CROUTON_TEST_SECRET_OUTPUT", dir.join("read-token"))
+            .env_remove("CROUTON_MACHINE_TOKEN");
+        command
+    }
+
+    fn run_secret_helper(dir: &Path, action: &str, token_env: Option<&str>) -> Output {
+        let mut command = secret_helper_command(dir, action);
+        if let Some(token) = token_env {
+            command.env("CROUTON_MACHINE_TOKEN", token);
+        }
+        command.output().unwrap()
+    }
+
+    #[test]
+    #[ignore = "helper process for the cross-process secret tests"]
+    fn secret_file_helper() {
+        let output = std::env::var_os("CROUTON_TEST_SECRET_OUTPUT")
+            .map(PathBuf::from)
+            .expect("helper needs CROUTON_TEST_SECRET_OUTPUT");
+        match std::env::var("CROUTON_TEST_SECRET_ACTION").as_deref() {
+            Ok("write") => store_machine_token("machine-process", "process-token").unwrap(),
+            Ok("write-many") => {
+                let prefix = std::env::var("CROUTON_TEST_SECRET_PREFIX")
+                    .expect("helper needs CROUTON_TEST_SECRET_PREFIX");
+                for index in 0..CONCURRENT_WRITER_ENTRIES {
+                    store_machine_token(&format!("{prefix}-{index}"), "shared-token").unwrap();
+                }
+            }
+            Ok("read") => {
+                let token = machine_token("machine-process").unwrap();
+                fs::write(output, token).unwrap();
+            }
+            other => panic!("unexpected secret helper action: {other:?}"),
+        }
+    }
+
+    fn read_helper_token(dir: &Path) -> String {
+        fs::read_to_string(dir.join("read-token")).unwrap()
+    }
+
+    const CONCURRENT_WRITERS: usize = 8;
+    const CONCURRENT_WRITER_ENTRIES: usize = 10;
+
+    #[test]
+    fn concurrent_writers_keep_every_entry() {
+        use std::process::Stdio;
+        let dir = temp_config_dir("concurrent");
+        let mut children = Vec::new();
+        for writer in 0..CONCURRENT_WRITERS {
+            let mut command = secret_helper_command(&dir, "write-many");
+            command
+                .env("CROUTON_TEST_SECRET_PREFIX", format!("writer-{writer}"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            children.push((writer, command.spawn().unwrap()));
+        }
+        for (writer, child) in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "writer {writer} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let secrets = read_secrets(&dir.join(SECRETS_FILE_NAME)).unwrap();
+        let accounts = secrets.get(KEYCHAIN_SERVICE).unwrap();
+        assert_eq!(
+            accounts.len(),
+            CONCURRENT_WRITERS * CONCURRENT_WRITER_ENTRIES
+        );
+        for writer in 0..CONCURRENT_WRITERS {
+            for index in 0..CONCURRENT_WRITER_ENTRIES {
+                assert!(
+                    accounts.contains_key(&format!("writer-{writer}-{index}")),
+                    "writer {writer} entry {index} was lost"
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn temp_file_does_not_follow_planted_symlink() {
+        let dir = temp_config_dir("symlink");
+        create_private_dir(&dir).unwrap();
+        let target = dir.join("symlink-target");
+        let planted = dir.join("planted.tmp");
+        std::os::unix::fs::symlink(&target, &planted).unwrap();
+        assert!(create_private_file(&planted, b"planted-secret").is_err());
+        assert!(
+            !target.exists(),
+            "secrets were written through the planted symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_secrets_replaces_a_symlinked_target_without_following_it() {
+        let dir = temp_config_dir("symlink-target");
+        create_private_dir(&dir).unwrap();
+        let path = dir.join(SECRETS_FILE_NAME);
+        let outside = dir.join("outside.json");
+        fs::write(&outside, b"{}").unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        file_store_set(&path, KEYCHAIN_SERVICE, "machine-link", "link-token").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"{}");
+        assert!(
+            !fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            file_store_get(&path, KEYCHAIN_SERVICE, "machine-link").unwrap(),
+            "link-token"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn machine_token_persists_across_processes_with_file_backend() {
+        let dir = temp_config_dir("persist");
+        let write = run_secret_helper(&dir, "write", None);
+        assert!(
+            write.status.success(),
+            "write helper failed: {}",
+            String::from_utf8_lossy(&write.stderr)
+        );
+        let read = run_secret_helper(&dir, "read", None);
+        assert!(
+            read.status.success(),
+            "read helper failed: {}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        assert_eq!(read_helper_token(&dir), "process-token");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn machine_token_env_override_wins_over_file_backend() {
+        let dir = temp_config_dir("env");
+        let write = run_secret_helper(&dir, "write", None);
+        assert!(
+            write.status.success(),
+            "write helper failed: {}",
+            String::from_utf8_lossy(&write.stderr)
+        );
+        let read = run_secret_helper(&dir, "read", Some("env-token"));
+        assert!(
+            read.status.success(),
+            "read helper failed: {}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        assert_eq!(read_helper_token(&dir), "env-token");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn secrets_file_is_private_on_unix() {
+        let dir = temp_config_dir("perms");
+        let path = dir.join(SECRETS_FILE_NAME);
+        file_store_set(&path, KEYCHAIN_SERVICE, "machine-perms", "perm-token").unwrap();
+        assert_eq!(
+            file_store_get(&path, KEYCHAIN_SERVICE, "machine-perms").unwrap(),
+            "perm-token"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

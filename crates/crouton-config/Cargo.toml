@@ -6,6 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+fs4 = "=1.1.1"
 keyring.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# vendored builds libdbus from source so headless CI needs no libdbus-1-dev package.
+keyring = { workspace = true, features = ["linux-native-sync-persistent", "crypto-rust", "vendored"] }
