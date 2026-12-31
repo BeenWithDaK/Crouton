@@ -808,6 +808,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crouton-grok"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "crouton-config",
+ "crouton-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "crouton-hub"
 version = "0.1.0"
 dependencies = [

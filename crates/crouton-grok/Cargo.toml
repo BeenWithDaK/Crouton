@@ -1,0 +1,19 @@
+[package]
+name = "crouton-grok"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "xAI Grok client and Crumbs agent runner for Crouton"
+
+[dependencies]
+crouton-core = { path = "../crouton-core" }
+crouton-config = { path = "../crouton-config" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "=2.0.21"
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
