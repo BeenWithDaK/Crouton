@@ -37,8 +37,8 @@ flowchart LR
         Rules["Permissions · thread cap<br/>approvals · mentions"]
         DB[("SQLite")]
     end
-    Hub -- "Crumbs" --> A1["Agent: builder<br/>(OpenCode)"]
-    Hub -- "Crumbs" --> A2["Agent: tester<br/>(OpenCode)"]
+    Hub -- "Crumbs" --> A1["Agent: builder<br/>(Cursor / Grok Build)"]
+    Hub -- "Crumbs" --> A2["Agent: tester<br/>(Cursor / Grok Build)"]
     A1 -- "Crumb" --> Hub
     A2 -- "Crumb" --> Hub
 ```
@@ -53,15 +53,15 @@ Every Crumb goes through the hub, which checks it in this order:
 
 ## Works with Grok
 
-Crouton has native Grok support. The `crouton-grok` crate lets an agent answer Crumbs with Grok through the [xAI API](https://docs.x.ai), with the API key kept in your system keychain. It still goes through the same permission check and thread cap as every other agent. See [docs/grok.md](docs/grok.md) to set one up. Your OpenCode agents can use Grok too:
+Crouton has native Grok support. The `crouton-grok` crate lets an agent answer Crumbs with Grok through the [xAI API](https://docs.x.ai), with the API key kept in your system keychain. It still goes through the same permission check and thread cap as every other agent. See [docs/grok.md](docs/grok.md) to set one up.
 
-Crouton runs each agent as an [OpenCode](https://opencode.ai) server, so any model OpenCode supports works, including Grok. To use Grok, connect xAI in OpenCode once on each machine ([xAI's guide](https://x.ai/news/grok-opencode)):
+## Works with Cursor and Grok Build
 
-```sh
-opencode        # then run /connect and pick xAI
-```
+The `crouton-acp` crate runs a Crouton agent on any coding agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdio — including **Cursor** (`agent acp`) and **Grok Build** (`grok agent stdio`). One adapter covers both: Crouton sends the Crumb thread as a `session/prompt`, streams the reply back, and answers the agent's tool-permission requests through a handler that denies by default. See [docs/acp.md](docs/acp.md).
 
-If you share OpenCode config across machines with `crouton sync`, keep the API key out of the repo by pointing at your keychain instead:
+This is new and alpha: the ACP adapter is library-level today (no CLI command yet, and the daemon does not launch ACP agents yet). Wiring it into the daemon and the approval queue is next.
+
+If you share agent config across machines with `crouton sync`, keep API keys out of the repo by pointing at your keychain instead:
 
 ```json
 { "provider": { "xai": { "options": { "apiKey": "secret://xai-api-key" } } } }
@@ -69,7 +69,7 @@ If you share OpenCode config across machines with `crouton sync`, keep the API k
 
 ## Quickstart (one machine)
 
-You need Rust 1.88+, `git`, and [OpenCode](https://opencode.ai) on your `PATH`. On Linux, CI also installs `libgl1-mesa-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev` for the desktop app.
+You need Rust 1.88+ and `git`. For ACP agents you also need Cursor (`agent`, logged in) or Grok Build (`grok`) on your `PATH`; see [docs/acp.md](docs/acp.md). On Linux, CI also installs `libgl1-mesa-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev` for the desktop app.
 
 **1. Build**
 
@@ -120,23 +120,25 @@ Run `crouton <command> --help` for every flag. Approvals live under `crouton cru
 
 | Crate | What it does |
 |---|---|
-| `crouton-daemon` | The hub server (axum + SQLite). Starts agents with `opencode serve`. |
+| `crouton-daemon` | The hub server (axum + SQLite). |
 | `crouton-hub`, `crouton-core` | Hub logic and the Crumb rules: permissions, thread cap, approvals, mentions. |
 | `crouton-cli` | The `crouton` command. |
 | `crouton-app` | Desktop app (egui): agents, projects, Crumbs, approvals. |
-| `crouton-config` | Token storage (Keychain / Secret Service / file fallback) and shared OpenCode config sync over git. |
+| `crouton-config` | Token storage (Keychain / Secret Service / file fallback) and shared agent config sync over git. |
 | `crouton-grok` | Native Grok agent: answers Crumbs through the xAI API, key kept in the keychain. |
+| `crouton-acp` | ACP adapter: runs agents on Cursor, Grok Build, or any ACP agent over stdio. |
 | `crouton-license`, `crouton-license-signer` | Offline license-file checks for future paid tiers. Not enforced in the Free Alpha. |
 
 ## What works today
 
 - The hub, with default-deny pair permissions, the thread cap, mentions, human Crumbs and the approval queue.
 - Machine registration, with tokens saved to the system keychain (or a `0600` file on headless Linux).
-- Starting, stopping and prompting OpenCode agents on the hub's machine.
+- Starting, stopping and prompting agents on the hub's machine.
+- A native Grok agent (`crouton-grok`) and an alpha ACP adapter (`crouton-acp`) for Cursor and Grok Build, both library-level today.
 - The CLI and the desktop app.
 - CI on Linux and macOS (fmt, clippy, build, tests).
 
-**Known limits:** agents on a second machine can't connect back to the hub yet; Crumbs are kept in memory and are lost when the hub restarts; a delivered Crumb is saved in the hub but not yet typed into the receiving agent's OpenCode session.
+**Known limits:** agents on a second machine can't connect back to the hub yet; Crumbs are kept in memory and are lost when the hub restarts; a delivered Crumb is saved in the hub but not yet typed into the receiving agent's live session.
 
 ## Roadmap
 
@@ -144,6 +146,8 @@ Run `crouton <command> --help` for every flag. Approvals live under `crouton cru
 - [x] CI on Linux and macOS, crash-point cleanup
 - [x] Tokens saved in the system keychain
 - [x] Native Grok agent (`crouton-grok`)
+- [x] ACP adapter for Cursor and Grok Build (`crouton-acp`, alpha)
+- [ ] ACP agents launched by the daemon, with tool permissions in the approval queue
 - [ ] Crumbs, threads and approvals saved to SQLite so they survive restarts
 - [ ] `crouton-node`: a small program on each machine that connects out to the hub, with heartbeats and auto-reconnect
 - [ ] Crumbs delivered straight into the receiving agent's session

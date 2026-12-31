@@ -536,7 +536,7 @@ fn sync(command: SyncCommand) -> Result<(), String> {
             println!("{}", apply_pull(&repo, &upstream)?);
         }
         SyncCommand::Push => {
-            push(&repo, "Sync opencode config from this host")?;
+            push(&repo, "Sync agent config from this host")?;
             println!("Config changes pushed");
         }
     }

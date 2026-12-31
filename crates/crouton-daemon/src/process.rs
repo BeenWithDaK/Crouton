@@ -101,7 +101,7 @@ impl AgentProcesses {
         }
         let mut child = command
             .spawn()
-            .map_err(|error| format!("could not start `opencode serve`: {error}"))?;
+            .map_err(|error| format!("could not start agent server: {error}"))?;
 
         let mut is_ready = false;
         for _ in 0..50 {
@@ -110,7 +110,7 @@ impl AgentProcesses {
                 .map_err(|error| error.to_string())?
                 .is_some()
             {
-                return Err("opencode server exited before becoming ready".to_owned());
+                return Err("agent server exited before becoming ready".to_owned());
             }
             if self
                 .request(self.client.get(format!("{server_url}/global/health")))
@@ -125,7 +125,7 @@ impl AgentProcesses {
         }
         if !is_ready {
             let _ = child.start_kill();
-            return Err("timed out waiting for opencode server health".to_owned());
+            return Err("timed out waiting for agent server health".to_owned());
         }
 
         let response = self
@@ -133,20 +133,20 @@ impl AgentProcesses {
             .json(&json!({ "title": format!("Crouton: {}", agent.name) }))
             .send()
             .await
-            .map_err(|error| format!("could not create opencode session: {error}"))?;
+            .map_err(|error| format!("could not create agent session: {error}"))?;
         if !response.status().is_success() {
             let status = response.status();
             let _ = child.start_kill();
-            return Err(format!("opencode session creation returned {status}"));
+            return Err(format!("agent session creation returned {status}"));
         }
         let session: Value = response
             .json()
             .await
-            .map_err(|error| format!("invalid opencode session response: {error}"))?;
+            .map_err(|error| format!("invalid agent session response: {error}"))?;
         let session_id = session
             .get("id")
             .and_then(Value::as_str)
-            .ok_or_else(|| "opencode session response had no id".to_owned())?
+            .ok_or_else(|| "agent session response had no id".to_owned())?
             .to_owned();
 
         self.processes.lock().await.insert(
@@ -178,7 +178,7 @@ impl AgentProcesses {
         if let Some(path) = process.config_file {
             let _ = std::fs::remove_file(path);
         }
-        kill_result.map_err(|error| format!("could not stop opencode server: {error}"))
+        kill_result.map_err(|error| format!("could not stop agent server: {error}"))
     }
 
     pub async fn restart(
@@ -207,11 +207,11 @@ impl AgentProcesses {
             .json(&json!({ "parts": [{ "type": "text", "text": prompt }] }))
             .send()
             .await
-            .map_err(|error| format!("could not send prompt to opencode: {error}"))?;
+            .map_err(|error| format!("could not send prompt to agent: {error}"))?;
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(format!("opencode prompt returned {}", response.status()))
+            Err(format!("agent prompt returned {}", response.status()))
         }
     }
 
@@ -223,9 +223,9 @@ impl AgentProcesses {
             )))
             .send()
             .await
-            .map_err(|error| format!("could not read opencode output: {error}"))?;
+            .map_err(|error| format!("could not read agent output: {error}"))?;
         if !response.status().is_success() {
-            return Err(format!("opencode output returned {}", response.status()));
+            return Err(format!("agent output returned {}", response.status()));
         }
         response.json().await.map_err(|error| error.to_string())
     }
