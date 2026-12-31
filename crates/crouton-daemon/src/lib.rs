@@ -325,6 +325,17 @@ async fn list_agents(
     headers: HeaderMap,
 ) -> Result<Json<Vec<Agent>>, ApiError> {
     require_operator(&headers, &state)?;
+    // Surface agents whose process died since start instead of showing
+    // them as running forever.
+    for (agent_id, reason) in state.processes.reap_dead().await {
+        if let Ok(stopped) = state
+            .hub
+            .stop_agent_with_reason(&agent_id, unix_time(), Some(reason))
+        {
+            let _ = state.store.save("agents", &stopped.id, &stopped);
+            state.notify("agent", &stopped.id);
+        }
+    }
     Ok(Json(state.hub.agents()))
 }
 
@@ -367,12 +378,13 @@ async fn start_agent(
     {
         let stopped = state
             .hub
-            .stop_agent(&agent.id, unix_time())
+            .stop_agent_with_reason(&agent.id, unix_time(), Some(error.clone()))
             .map_err(ApiError::from)?;
         state
             .store
             .save("agents", &stopped.id, &stopped)
             .map_err(ApiError::internal)?;
+        state.notify("agent", &stopped.id);
         return Err(ApiError::new(StatusCode::BAD_GATEWAY, error));
     }
     state
@@ -437,7 +449,7 @@ async fn restart_agent(
     {
         let stopped = state
             .hub
-            .stop_agent(&agent.id, now)
+            .stop_agent_with_reason(&agent.id, now, Some(error.clone()))
             .map_err(ApiError::from)?;
         state
             .store

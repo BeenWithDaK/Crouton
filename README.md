@@ -69,7 +69,7 @@ If you share agent config across machines with `crouton sync`, keep API keys out
 
 ## Quickstart (one machine)
 
-You need Rust 1.88+ and `git`. For ACP agents you also need Cursor (`agent`, logged in) or Grok Build (`grok`) on your `PATH`; see [docs/acp.md](docs/acp.md). On Linux, CI also installs `libgl1-mesa-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev` for the desktop app.
+You need Rust 1.88+ and `git`. Starting an agent also needs an agent runtime on your `PATH`: today the daemon launches each agent with `opencode serve`, so install [OpenCode](https://opencode.ai) first (or point `CROUTON_AGENT_COMMAND` at a compatible runtime). Cursor and Grok Build support via ACP is in the `crouton-acp` crate but is not wired into the daemon's agent launch yet; see [docs/acp.md](docs/acp.md). If the runtime is missing, `crouton agent start` now says so by name instead of failing silently. On Linux, CI also installs `libgl1-mesa-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev` for the desktop app.
 
 **1. Build**
 
