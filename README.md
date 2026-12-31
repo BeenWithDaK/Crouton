@@ -57,9 +57,9 @@ Crouton has native Grok support. The `crouton-grok` crate lets an agent answer C
 
 ## Works with Cursor and Grok Build
 
-The `crouton-acp` crate runs a Crouton agent on any coding agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdio — including **Cursor** (`agent acp`) and **Grok Build** (`grok agent stdio`). One adapter covers both: Crouton sends the Crumb thread as a `session/prompt`, streams the reply back, and answers the agent's tool-permission requests through a handler that denies by default. See [docs/acp.md](docs/acp.md).
+The daemon launches each agent on any coding agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdio — including **Cursor** (`agent acp`) and **Grok Build** (`grok agent stdio`). One adapter covers both: starting an agent spawns its ACP subprocess and opens a session, a delivered Crumb is sent as a `session/prompt` with the thread as context, and the streamed reply is posted back through the bus, so pair permissions and the exchange cap still apply. Pick the runtime per agent with `--runtime cursor` or `--runtime grok-build` (default: whichever is installed), or `--agent-command "<command>"` for any other ACP agent. See [docs/acp.md](docs/acp.md).
 
-This is new and alpha: the ACP adapter is library-level today (no CLI command yet, and the daemon does not launch ACP agents yet). Wiring it into the daemon and the approval queue is next.
+Alpha note: when an agent asks permission to run a tool (`session/request_permission`), Crouton denies it by default today. Routing those requests into the human approval queue is next; nothing is auto-approved.
 
 If you share agent config across machines with `crouton sync`, keep API keys out of the repo by pointing at your keychain instead:
 
@@ -69,7 +69,7 @@ If you share agent config across machines with `crouton sync`, keep API keys out
 
 ## Quickstart (one machine)
 
-You need Rust 1.88+ and `git`. Starting an agent also needs an agent runtime on your `PATH`: today the daemon launches each agent with `opencode serve`, so install [OpenCode](https://opencode.ai) first (or point `CROUTON_AGENT_COMMAND` at a compatible runtime). Cursor and Grok Build support via ACP is in the `crouton-acp` crate but is not wired into the daemon's agent launch yet; see [docs/acp.md](docs/acp.md). If the runtime is missing, `crouton agent start` now says so by name instead of failing silently. On Linux, CI also installs `libgl1-mesa-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev` for the desktop app.
+You need Rust 1.88+, `git`, and an ACP agent runtime on your `PATH`: the [Cursor CLI](https://cursor.com/cli) (run `agent login` once) or [Grok Build](https://x.ai/cli) (sign in once). The daemon launches each agent with `agent acp` or `grok agent stdio`; if neither is installed, `crouton agent start` says so by name instead of failing silently. On Linux, CI also installs `libgl1-mesa-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev` for the desktop app.
 
 **1. Build**
 
@@ -94,8 +94,9 @@ Check it in another terminal: `curl http://127.0.0.1:7400/health` should print `
 ```sh
 crouton auth store-operator-token
 crouton machine register --name laptop      # prints the machine id
-crouton agent start --machine-id MACHINE_ID --name builder
-crouton agent start --machine-id MACHINE_ID --name tester
+crouton agent start --machine-id MACHINE_ID --name builder --runtime cursor
+crouton agent start --machine-id MACHINE_ID --name tester --runtime grok-build
+# (--runtime is optional: Crouton auto-detects whichever is installed)
 ```
 
 **4. Allow them to talk, then send a Crumb**
@@ -105,7 +106,7 @@ crouton crumb allow --sender builder --recipient tester
 crouton crumb allow --sender tester  --recipient builder
 crouton crumb send --machine-id MACHINE_ID --sender builder --recipient tester \
   --thread-id first --body "@tester can you run the test suite?"
-crouton crumb thread --thread-id first
+crouton crumb thread --thread-id first   # tester's reply lands here
 ```
 
 **5. Open the desktop app** to see agents, Crumbs, mentions and approvals:
@@ -133,12 +134,12 @@ Run `crouton <command> --help` for every flag. Approvals live under `crouton cru
 
 - The hub, with default-deny pair permissions, the thread cap, mentions, human Crumbs and the approval queue.
 - Machine registration, with tokens saved to the system keychain (or a `0600` file on headless Linux).
-- Starting, stopping and prompting agents on the hub's machine.
-- A native Grok agent (`crouton-grok`) and an alpha ACP adapter (`crouton-acp`) for Cursor and Grok Build, both library-level today.
+- Starting, stopping and prompting agents on the hub's machine, launched over ACP on Cursor or Grok Build; a delivered Crumb prompts the receiving agent and its reply lands in the thread.
+- A native Grok agent (`crouton-grok`, library-level) and the ACP adapter (`crouton-acp`) the daemon launches agents with.
 - The CLI and the desktop app.
 - CI on Linux and macOS (fmt, clippy, build, tests).
 
-**Known limits:** agents on a second machine can't connect back to the hub yet; Crumbs are kept in memory and are lost when the hub restarts; a delivered Crumb is saved in the hub but not yet typed into the receiving agent's live session.
+**Known limits:** agents on a second machine can't connect back to the hub yet; Crumbs are kept in memory and are lost when the hub restarts; agent tool-permission requests are denied by default until they are wired into the approval queue.
 
 ## Roadmap
 
@@ -147,10 +148,10 @@ Run `crouton <command> --help` for every flag. Approvals live under `crouton cru
 - [x] Tokens saved in the system keychain
 - [x] Native Grok agent (`crouton-grok`)
 - [x] ACP adapter for Cursor and Grok Build (`crouton-acp`, alpha)
-- [ ] ACP agents launched by the daemon, with tool permissions in the approval queue
+- [x] ACP agents launched by the daemon (Cursor / Grok Build)
+- [ ] Agent tool permissions in the human approval queue (denied by default today)
 - [ ] Crumbs, threads and approvals saved to SQLite so they survive restarts
 - [ ] `crouton-node`: a small program on each machine that connects out to the hub, with heartbeats and auto-reconnect
-- [ ] Crumbs delivered straight into the receiving agent's session
 - [ ] Cross-machine approvals end to end, plus a two-machine test
 - [ ] Per-user tokens and an audit log
 - [ ] Prebuilt releases for macOS (Apple Silicon) and Linux

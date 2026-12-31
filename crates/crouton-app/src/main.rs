@@ -532,15 +532,16 @@ impl CroutonApp {
         {
             ui.heading(RichText::new(&agent.name).color(tokens::TEXT));
             ui.label(format!(
-                "{} · {} · {}",
+                "{} · {} · {} · {}",
                 status_label(&agent.status),
+                runtime_label(agent.runtime.as_deref()),
                 self.machine_name(&agent.machine_id),
                 self.project_name(agent.project_id.as_deref())
             ));
-            if agent.status == AgentStatus::Stopped {
-                if let Some(reason) = &agent.stop_reason {
-                    ui.colored_label(Color32::LIGHT_RED, format!("Stopped: {reason}"));
-                }
+            if agent.status == AgentStatus::Stopped
+                && let Some(reason) = &agent.stop_reason
+            {
+                ui.colored_label(Color32::LIGHT_RED, format!("Stopped: {reason}"));
             }
             if let Ok(machine_token) = machine_token(&agent.machine_id) {
                 let (label, action) = if agent.status == AgentStatus::Running {
@@ -879,29 +880,26 @@ fn fetch<T: DeserializeOwned>(client: &Client, url: &str) -> Result<T, String> {
 }
 
 fn output_text(output: Option<&Value>) -> Vec<String> {
-    let Some(messages) = output.and_then(Value::as_array) else {
+    let Some(turns) = output
+        .and_then(|output| output.get("turns"))
+        .and_then(Value::as_array)
+    else {
         return Vec::new();
     };
-    messages
+    turns
         .iter()
-        .filter(|message| {
-            message
-                .pointer("/info/role")
-                .and_then(Value::as_str)
-                .is_none_or(|role| role == "assistant")
-        })
-        .flat_map(|message| {
-            message
-                .get("parts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|part| {
-                    (part.get("type").and_then(Value::as_str) == Some("text"))
-                        .then(|| part.get("text").and_then(Value::as_str))
-                        .flatten()
-                        .map(str::to_owned)
-                })
+        .flat_map(|turn| {
+            let mut lines = Vec::new();
+            if let Some(prompt) = turn.get("prompt").and_then(Value::as_str) {
+                lines.push(format!("> {prompt}"));
+            }
+            if let Some(reply) = turn.get("reply").and_then(Value::as_str) {
+                lines.push(reply.to_owned());
+            }
+            if let Some(error) = turn.get("error").and_then(Value::as_str) {
+                lines.push(format!("Error: {error}"));
+            }
+            lines
         })
         .collect()
 }
@@ -916,6 +914,15 @@ fn stopped_age(stopped_at: Option<Timestamp>, now: Timestamp) -> String {
         format!("stopped {}d ago", hours / 24)
     } else {
         format!("stopped {hours}h ago")
+    }
+}
+
+fn runtime_label(runtime: Option<&str>) -> &'static str {
+    match runtime {
+        Some("cursor") => "Cursor",
+        Some("grok-build") => "Grok Build",
+        Some("custom") => "Custom ACP",
+        _ => "ACP",
     }
 }
 

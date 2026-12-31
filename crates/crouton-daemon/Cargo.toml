@@ -8,12 +8,11 @@ rust-version.workspace = true
 [dependencies]
 axum.workspace = true
 crouton-core = { path = "../crouton-core" }
-crouton-config = { path = "../crouton-config" }
+crouton-acp = { path = "../crouton-acp" }
 crouton-hub = { path = "../crouton-hub" }
 futures-util.workspace = true
 parking_lot.workspace = true
 rusqlite.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

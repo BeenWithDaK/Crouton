@@ -76,6 +76,14 @@ enum AgentCommand {
         name: Option<String>,
         #[arg(long)]
         project_id: Option<String>,
+        /// ACP runtime: cursor or grok-build (default: auto-detect)
+        #[arg(long, value_parser = ["cursor", "grok-build"])]
+        runtime: Option<String>,
+        /// Custom ACP command line, e.g. "my-agent acp" (wins over --runtime)
+        #[arg(long)]
+        agent_command: Option<String>,
+        #[arg(long)]
+        directory: Option<String>,
     },
     Stop {
         #[arg(long)]
@@ -88,6 +96,11 @@ enum AgentCommand {
         machine_id: String,
         #[arg(long)]
         agent_id: String,
+        /// Switch runtime on restart: cursor or grok-build
+        #[arg(long, value_parser = ["cursor", "grok-build"])]
+        runtime: Option<String>,
+        #[arg(long)]
+        agent_command: Option<String>,
     },
     Prompt {
         #[arg(long)]
@@ -257,6 +270,9 @@ async fn run() -> Result<(), String> {
                 machine_id,
                 name,
                 project_id,
+                runtime,
+                agent_command,
+                directory,
             } => {
                 let token = machine_token(&machine_id)?;
                 let result = api(
@@ -268,6 +284,9 @@ async fn run() -> Result<(), String> {
                         "machine_token": token,
                         "name": name,
                         "project_id": project_id,
+                        "runtime": runtime,
+                        "agent_command": agent_command,
+                        "directory": directory,
                     })),
                 )
                 .await?;
@@ -290,13 +309,15 @@ async fn run() -> Result<(), String> {
             AgentCommand::Restart {
                 machine_id,
                 agent_id,
+                runtime,
+                agent_command,
             } => {
                 let token = machine_token(&machine_id)?;
                 let result = api(
                     &client,
                     Method::POST,
                     &format!("{base}/api/agents/{agent_id}/restart"),
-                    Some(json!({ "machine_id": machine_id, "machine_token": token })),
+                    Some(json!({ "machine_id": machine_id, "machine_token": token, "runtime": runtime, "agent_command": agent_command })),
                 )
                 .await?;
                 print_json(&result);
@@ -307,7 +328,7 @@ async fn run() -> Result<(), String> {
                 prompt,
             } => {
                 let token = machine_token(&machine_id)?;
-                api(
+                let result = api(
                     &client,
                     Method::POST,
                     &format!("{base}/api/agents/{agent_id}/prompt"),
@@ -318,7 +339,10 @@ async fn run() -> Result<(), String> {
                     })),
                 )
                 .await?;
-                println!("Prompt queued");
+                match result.get("reply").and_then(Value::as_str) {
+                    Some(reply) => println!("{reply}"),
+                    None => print_json(&result),
+                }
             }
             AgentCommand::Output {
                 machine_id,
