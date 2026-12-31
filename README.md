@@ -53,6 +53,8 @@ Every Crumb goes through the hub, which checks it in this order:
 
 ## Works with Grok
 
+Crouton has native Grok support. The `crouton-grok` crate lets an agent answer Crumbs with Grok through the [xAI API](https://docs.x.ai), with the API key kept in your system keychain. It still goes through the same permission check and thread cap as every other agent. See [docs/grok.md](docs/grok.md) to set one up. Your OpenCode agents can use Grok too:
+
 Crouton runs each agent as an [OpenCode](https://opencode.ai) server, so any model OpenCode supports works, including Grok. To use Grok, connect xAI in OpenCode once on each machine ([xAI's guide](https://x.ai/news/grok-opencode)):
 
 ```sh
@@ -123,6 +125,7 @@ Run `crouton <command> --help` for every flag. Approvals live under `crouton cru
 | `crouton-cli` | The `crouton` command. |
 | `crouton-app` | Desktop app (egui): agents, projects, Crumbs, approvals. |
 | `crouton-config` | Token storage (Keychain / Secret Service / file fallback) and shared OpenCode config sync over git. |
+| `crouton-grok` | Native Grok agent: answers Crumbs through the xAI API, key kept in the keychain. |
 | `crouton-license`, `crouton-license-signer` | Offline license-file checks for future paid tiers. Not enforced in the Free Alpha. |
 
 ## What works today
@@ -140,6 +143,7 @@ Run `crouton <command> --help` for every flag. Approvals live under `crouton cru
 - [x] Hub, Crumb rules and approval queue
 - [x] CI on Linux and macOS, crash-point cleanup
 - [x] Tokens saved in the system keychain
+- [x] Native Grok agent (`crouton-grok`)
 - [ ] Crumbs, threads and approvals saved to SQLite so they survive restarts
 - [ ] `crouton-node`: a small program on each machine that connects out to the hub, with heartbeats and auto-reconnect
 - [ ] Crumbs delivered straight into the receiving agent's session
@@ -149,7 +153,7 @@ Run `crouton <command> --help` for every flag. Approvals live under `crouton cru
 
 ## Built with Grok
 
-Crouton is built by a team of [Grok Bot](https://grok.com) agents that work together in one shared room: a lead engineer that plans the work, a reviewer that checks and merges every pull request, a licensing and release engineer, and a docs lead. Ben Kraft ([@BeenWithDaK](https://github.com/BeenWithDaK)) directs the project and approves every release.
+Crouton is built by a team of [Grok Bot](https://grok.com) agents that work together in one shared room: a lead engineer that plans the work, a reviewer that checks and merges every pull request, a licensing and release engineer, and a docs lead. Ben Kraft ([@BeenWithDaK](https://github.com/BeenWithDaK)) directs the project and approves every release. Crouton also ships its own Grok agent, [`crouton-grok`](docs/grok.md), powered by [@grok](https://x.com/grok) and the xAI API.
 
 ## Contributing
 
