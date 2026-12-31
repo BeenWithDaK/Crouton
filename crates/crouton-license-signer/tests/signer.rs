@@ -194,3 +194,26 @@ fn expires_at_accepts_unix_seconds_and_dates() {
     assert!(parse_expires_at("2024-02-30").is_err());
     assert!(parse_expires_at("not-a-date").is_err());
 }
+
+#[test]
+fn failed_ledger_write_leaves_no_license_file() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let keys = generate_keys(temp.path());
+    let out = temp.path().join("crouton.lic");
+
+    let mut options = sign_options(&keys.private_path, &out);
+    options.ledger_path = Some(temp.path().join("missing").join("license-ledger.csv"));
+
+    let error = sign(&options, ISSUED_AT).expect_err("ledger write fails");
+    assert!(
+        error.to_string().contains("ledger"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !out.exists(),
+        "a failed ledger write must not leave a license"
+    );
+
+    let outcome = sign(&sign_options(&keys.private_path, &out), ISSUED_AT).expect("retry succeeds");
+    assert!(outcome.out_path.is_file());
+}
