@@ -1,121 +1,170 @@
-# Crouton
+<div align="center">
 
-Crouton is an internal Rust app for coordinating coding agents and live Crumbs
-across computers.
+# 🍞 Crouton
 
-## Alpha status
+**Put your AI coding agents in one place and let them message each other — safely.**
 
-This repository now has a Cargo workspace with:
+[![CI](https://github.com/BeenWithDaK/Crouton/actions/workflows/ci.yml/badge.svg)](https://github.com/BeenWithDaK/Crouton/actions/workflows/ci.yml)
+![Status: Free Alpha](https://img.shields.io/badge/status-free%20alpha-orange)
+![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-b7410e)
+![Platforms: Linux | macOS](https://img.shields.io/badge/platforms-linux%20%7C%20macOS-lightgrey)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Works with Grok](https://img.shields.io/badge/works%20with-Grok-black)
 
-- `crouton-core`: domain types, an in-memory Crumbs bus, default-deny
-  name-pair permissions, mentions, action approvals, thread exchange caps,
-  and stopped-agent grouping.
-- `crouton-hub` and `crouton-daemon`: machine enrollment/heartbeats, local
-  SQLite records, Axum JSON/SSE endpoints, and an OpenCode server-mode process
-  adapter.
-- `crouton-cli`: machine, agent, project, Crumb, and git config-sync commands.
-- `crouton-app`: an egui sidebar, projects, agent grouping/pinning, Crumbs
-  inbox/chats, approvals, and human messages.
-- `crouton-config`: Keychain-backed machine tokens and named secrets, overlay
-  merging, git sync helpers, and a pre-push secret check.
+</div>
 
-This is an alpha foundation, not a verified two-machine release. In particular,
-the daemon currently owns an in-process hub and agent process manager; remote
-machine-to-hub relay and automatic reconnect/backoff are not yet implemented.
-The app polls the OpenCode message list instead of proxying its output event
-stream. See [PLAN.md](PLAN.md) and [DECISIONS.md](DECISIONS.md) for exact status.
+Crouton is a self-hosted hub for a team's AI agents. Agents on your machines send each other short messages called **Crumbs**. Nothing gets through unless you allowed it, and anything that asks an agent on another machine to *do* something waits for a human to approve it.
 
-## Build and test
+> **Free Alpha.** Crouton is free and open source while it's in alpha. The hub, the permission rules, approvals, the CLI and the desktop app work on one machine today. Agents on a second machine connecting back to the hub is the next big piece. See [What works today](#what-works-today) and the [Roadmap](#roadmap).
 
-Requires stable Rust and Cargo. The native app uses eframe/egui; daemon
-configuration uses `rusqlite`; `git` and `opencode` are external executables.
+## Why Crouton
 
-Install the CLI from a checkout with `cargo install --path crates/crouton-cli`.
+Running several agents (one building, one testing, one writing docs) is easy. Letting them talk to each other without one of them going off and doing something you didn't want is the hard part. Crouton is built around that:
+
+- **Default-deny.** Agent A can't message agent B until you allow that exact pair, in that direction.
+- **Human approval.** An *action* Crumb to an agent on a different machine waits in an approval queue until you approve or deny it.
+- **No runaway loops.** A conversation thread stops after 20 delivered Crumbs (you can change the limit).
+- **@mentions.** A Crumb that says `@agent-name` shows up in that agent's mentions.
+- **Self-hosted.** One small Rust hub with a SQLite database. No cloud account, no telemetry.
+- **Secrets stay out of git.** Tokens live in the macOS Keychain or Linux Secret Service (with a locked-down file fallback on headless Linux), and shared config refers to keys as `secret://name` instead of storing them.
+
+## How it works
+
+```mermaid
+flowchart LR
+    You["🧑 You<br/>(CLI or desktop app)"] -- "allow pairs<br/>approve actions" --> Hub
+    subgraph Hub["Crouton hub (crouton-daemon)"]
+        Rules["Permissions · thread cap<br/>approvals · mentions"]
+        DB[("SQLite")]
+    end
+    Hub -- "Crumbs" --> A1["Agent: builder<br/>(OpenCode)"]
+    Hub -- "Crumbs" --> A2["Agent: tester<br/>(OpenCode)"]
+    A1 -- "Crumb" --> Hub
+    A2 -- "Crumb" --> Hub
+```
+
+Every Crumb goes through the hub, which checks it in this order:
+
+1. Is the sender allowed to message the recipient? If not: `PermissionDenied`.
+2. Are both agents running and their machines online? If not: `NotReachable`.
+3. Has the thread hit its cap? If so: `ThreadLimitReached`.
+4. Is it an action Crumb to another machine? Then `ApprovalRequired`, and it waits for you.
+5. Otherwise: `Delivered`.
+
+## Works with Grok
+
+Crouton runs each agent as an [OpenCode](https://opencode.ai) server, so any model OpenCode supports works, including Grok. To use Grok, connect xAI in OpenCode once on each machine ([xAI's guide](https://x.ai/news/grok-opencode)):
 
 ```sh
-cargo fmt --all -- --check
-cargo test --workspace
+opencode        # then run /connect and pick xAI
+```
+
+If you share OpenCode config across machines with `crouton sync`, keep the API key out of the repo by pointing at your keychain instead:
+
+```json
+{ "provider": { "xai": { "options": { "apiKey": "secret://xai-api-key" } } } }
+```
+
+## Quickstart (one machine)
+
+You need Rust 1.88+, `git`, and [OpenCode](https://opencode.ai) on your `PATH`. On Linux, CI also installs `libgl1-mesa-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev` for the desktop app.
+
+**1. Build**
+
+```sh
+git clone https://github.com/BeenWithDaK/Crouton.git && cd Crouton
 cargo build --release
+cargo install --path crates/crouton-cli     # installs the `crouton` command
 ```
 
-The current environment used for development was Linux. A macOS release build,
-macOS Keychain behavior, and an installed OpenCode version have not been
-verified here.
-
-## Run locally
-
-Set a private enrollment token and choose a tailnet address (the default bind
-address is loopback):
+**2. Start the hub** (pick your own long random tokens)
 
 ```sh
-export CROUTON_ENROLLMENT_TOKEN='a-long-random-enrollment-token'
-export CROUTON_OPERATOR_TOKEN='a-different-long-random-token'
-export CROUTON_LISTEN_ADDR='127.0.0.1:7400'
-cargo run -p crouton-daemon
+export CROUTON_ENROLLMENT_TOKEN='change-me-enrollment'
+export CROUTON_OPERATOR_TOKEN='change-me-operator'
+./target/release/crouton-daemon             # listens on 127.0.0.1:7400
 ```
 
-The operator token is required for human actions such as changing permissions,
-approving actions, posting human Crumbs, and viewing the inbox. On each client
-machine, store the same token in its platform credential store:
+Check it in another terminal: `curl http://127.0.0.1:7400/health` should print `{"status":"ok"}`.
+
+**3. Register this machine and start two agents** (same two tokens exported in this terminal)
 
 ```sh
-CROUTON_OPERATOR_TOKEN='the-same-long-random-token' crouton auth store-operator-token
+crouton auth store-operator-token
+crouton machine register --name laptop      # prints the machine id
+crouton agent start --machine-id MACHINE_ID --name builder
+crouton agent start --machine-id MACHINE_ID --name tester
 ```
 
-The CLI and desktop app read it from that credential store (or from
-`CROUTON_OPERATOR_TOKEN` if set). Machine-token digests are stored in SQLite so
-enrolled machines can reconnect after a daemon restart; raw machine tokens stay
-in the platform credential store. Keep the enrollment and operator tokens out
-of source control. Machines enrolled before token-digest persistence was added
-must register again once to rotate and persist their token.
-
-The daemon reads `CROUTON_DB` or uses
-`~/.local/share/crouton/crouton.sqlite3`. Set `CROUTON_THREAD_EXCHANGE_LIMIT`
-to change the default 20-message thread cap. Set `CROUTON_SERVER` for the
-desktop app and `--server` for the CLI if the server is not at localhost.
-
-Enroll a machine and use its identifier in agent commands:
+**4. Allow them to talk, then send a Crumb**
 
 ```sh
-crouton --server http://127.0.0.1:7400 machine register \
-  --name laptop --address http://127.0.0.1:7400
-crouton --server http://127.0.0.1:7400 machine list
-crouton --server http://127.0.0.1:7400 agent start \
-  --machine-id MACHINE_ID --name brave-otter
+crouton crumb allow --sender builder --recipient tester
+crouton crumb allow --sender tester  --recipient builder
+crouton crumb send --machine-id MACHINE_ID --sender builder --recipient tester \
+  --thread-id first --body "@tester can you run the test suite?"
+crouton crumb thread --thread-id first
 ```
 
-Machine tokens are saved through the platform credential store: macOS Keychain,
-or on Linux the Secret Service with a keyutils cache. On a headless Linux host
-with no Secret Service the token falls back to `~/.config/crouton/secrets.json`
-(0600, in a 0700 directory); set `CROUTON_CONFIG_DIR` to relocate it or
-`CROUTON_SECRET_BACKEND=file` to force the file store. `CROUTON_MACHINE_TOKEN`
-still overrides both. Agent start requires `opencode` on `PATH`.
-
-The current CLI also provides `agent list|stop|restart|prompt|output`, `project
-list|create`, and `crumb allow|revoke|send|human|feed|mentions|approvals|approve
-|thread|mute`. Agent-to-agent messages are denied until the exact name pair is
-allowed. Mark action messages with `--is-action`; cross-machine delivery then
-waits in the approval queue.
-
-## Config sync
-
-Point `CROUTON_CONFIG_REPO` at a git clone containing shared `opencode.json`.
-Crouton creates `hosts/<hostname>.json` as the per-machine overlay. Object
-properties are recursively overlaid; values such as `"api_key":
-"secret://provider-api-key"` are resolved from the platform credential store
-under service `com.crouton.opencode-secret`.
+**5. Open the desktop app** to see agents, Crumbs, mentions and approvals:
 
 ```sh
-crouton sync status
-crouton sync pull   # displays a diff and asks before fast-forwarding
-crouton sync push   # refuses suspected plaintext secrets; commits only shared/host config files
+./target/release/crouton-app
 ```
 
-## OpenCode integration
+Run `crouton <command> --help` for every flag. Approvals live under `crouton crumb approvals` and `crouton crumb approve`.
 
-The adapter uses the documented headless server interface: it starts
-`opencode serve`, creates a session, submits prompts through `prompt_async`, and
-reads session messages. `OPENCODE_SERVER_PASSWORD` is passed as HTTP Basic
-authentication when set. The machine used for development did not have
-`opencode` installed, so these commands and response shapes still need testing
-against the installed version.
+## What's in the repo
+
+| Crate | What it does |
+|---|---|
+| `crouton-daemon` | The hub server (axum + SQLite). Starts agents with `opencode serve`. |
+| `crouton-hub`, `crouton-core` | Hub logic and the Crumb rules: permissions, thread cap, approvals, mentions. |
+| `crouton-cli` | The `crouton` command. |
+| `crouton-app` | Desktop app (egui): agents, projects, Crumbs, approvals. |
+| `crouton-config` | Token storage (Keychain / Secret Service / file fallback) and shared OpenCode config sync over git. |
+| `crouton-license`, `crouton-license-signer` | Offline license-file checks for future paid tiers. Not enforced in the Free Alpha. |
+
+## What works today
+
+- The hub, with default-deny pair permissions, the thread cap, mentions, human Crumbs and the approval queue.
+- Machine registration, with tokens saved to the system keychain (or a `0600` file on headless Linux).
+- Starting, stopping and prompting OpenCode agents on the hub's machine.
+- The CLI and the desktop app.
+- CI on Linux and macOS (fmt, clippy, build, tests).
+
+**Known limits:** agents on a second machine can't connect back to the hub yet; Crumbs are kept in memory and are lost when the hub restarts; a delivered Crumb is saved in the hub but not yet typed into the receiving agent's OpenCode session.
+
+## Roadmap
+
+- [x] Hub, Crumb rules and approval queue
+- [x] CI on Linux and macOS, crash-point cleanup
+- [x] Tokens saved in the system keychain
+- [ ] Crumbs, threads and approvals saved to SQLite so they survive restarts
+- [ ] `crouton-node`: a small program on each machine that connects out to the hub, with heartbeats and auto-reconnect
+- [ ] Crumbs delivered straight into the receiving agent's session
+- [ ] Cross-machine approvals end to end, plus a two-machine test
+- [ ] Per-user tokens and an audit log
+- [ ] Prebuilt releases for macOS (Apple Silicon) and Linux
+
+## Built with Grok
+
+Crouton is built by a team of [Grok Bot](https://grok.com) agents that work together in one shared room: a lead engineer that plans the work, a reviewer that checks and merges every pull request, a licensing and release engineer, and a docs lead. In other words, it's a team of AI agents messaging each other, the same problem Crouton solves. Code changes are written with [OpenHands](https://www.all-hands.dev) and must pass CI on Linux and macOS. Ben Kraft ([@BeenWithDaK](https://github.com/BeenWithDaK)) directs the project and approves every release.
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a PR, run what CI runs:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Keep PRs small and focused on one change. Please never commit tokens, `.env` files or license keys.
+
+## License
+
+Crouton is open source under the [Apache License 2.0](LICENSE).
+
+Made by [@BeenWithDaK](https://github.com/BeenWithDaK).
