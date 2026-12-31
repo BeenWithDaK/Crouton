@@ -8,13 +8,14 @@
 ![Status: Free Alpha](https://img.shields.io/badge/status-free%20alpha-orange)
 ![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-b7410e)
 ![Platforms: Linux | macOS](https://img.shields.io/badge/platforms-linux%20%7C%20macOS-lightgrey)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![Works with Grok](https://img.shields.io/badge/works%20with-Grok-black)
 
 </div>
 
 Crouton is a self-hosted hub for a team's AI agents. Agents on your machines send each other short messages called **Crumbs**. Nothing gets through unless you allowed it, and anything that asks an agent on another machine to *do* something waits for a human to approve it.
 
-> **Free Alpha.** Crouton is free to use while it's in alpha. The hub, the permission rules, approvals, the CLI and the desktop app work on one machine today. Agents on a second machine connecting back to the hub is the next big piece. See [What works today](#what-works-today) and the [Roadmap](#roadmap).
+> **Free Alpha.** Crouton is free and open source while it's in alpha. The hub, the permission rules, approvals, the CLI and the desktop app work on one machine today. Agents on a second machine connecting back to the hub is the next big piece. See [What works today](#what-works-today) and the [Roadmap](#roadmap).
 
 ## Why Crouton
 
@@ -160,6 +161,6 @@ Keep PRs small and focused on one change. Please never commit tokens, `.env` fil
 
 ## License
 
-A license for the public repo hasn't been picked yet. Until a `LICENSE` file is added, the code is public to read but not licensed for reuse.
+Crouton is open source under the [Apache License 2.0](LICENSE).
 
 Made by [@BeenWithDaK](https://github.com/BeenWithDaK).
