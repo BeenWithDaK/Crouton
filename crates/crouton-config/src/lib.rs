@@ -238,7 +238,7 @@ fn create_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
 pub fn config_repo() -> Result<PathBuf, String> {
     std::env::var_os("CROUTON_CONFIG_REPO")
         .map(PathBuf::from)
-        .ok_or_else(|| "set CROUTON_CONFIG_REPO to the opencode config git repository".to_owned())
+        .ok_or_else(|| "set CROUTON_CONFIG_REPO to the agent config git repository".to_owned())
 }
 
 pub fn git_status(repo: &Path) -> Result<String, String> {
@@ -405,7 +405,7 @@ fn resolve_secret_references(value: &mut Value) -> Result<(), String> {
         Value::String(value) if value.starts_with("secret://") => {
             let name = value.trim_start_matches("secret://");
             if name.is_empty() {
-                return Err("empty secret reference in opencode config".to_owned());
+                return Err("empty secret reference in agent config".to_owned());
             }
             *value = resolve_secret(name)?;
         }
