@@ -225,10 +225,7 @@ impl CrumbsBus {
         {
             return SendResult::NotReachable;
         }
-        if !self
-            .permissions
-            .contains(&(sender.to_owned(), recipient.to_owned()))
-        {
+        if !self.is_permitted(sender, recipient) {
             return SendResult::PermissionDenied;
         }
         if self.exchange_count(thread_id) >= self.exchange_limit {
@@ -322,10 +319,11 @@ impl CrumbsBus {
         {
             return Some(SendResult::NotReachable);
         }
-        if !crumb.recipient.as_ref().is_some_and(|recipient| {
-            self.permissions
-                .contains(&(crumb.sender.clone(), recipient.clone()))
-        }) {
+        if !crumb
+            .recipient
+            .as_ref()
+            .is_some_and(|recipient| self.is_permitted(&crumb.sender, recipient))
+        {
             return Some(SendResult::PermissionDenied);
         }
         let thread_id = crumb.thread_id.clone();
@@ -364,6 +362,11 @@ impl CrumbsBus {
         self.set_permission(sender, recipient, false);
     }
 
+    pub fn is_permitted(&self, sender: &str, recipient: &str) -> bool {
+        self.permissions
+            .contains(&(sender.to_owned(), recipient.to_owned()))
+    }
+
     pub fn thread(&self, thread_id: &str) -> Option<&Thread> {
         self.threads.get(thread_id).map(|state| &state.thread)
     }
@@ -397,7 +400,7 @@ impl CrumbsBus {
         self.approvals.values().collect()
     }
 
-    fn exchange_count(&self, thread_id: &str) -> usize {
+    pub fn exchange_count(&self, thread_id: &str) -> usize {
         self.threads
             .get(thread_id)
             .map_or(0, |state| state.thread.exchange_count)
