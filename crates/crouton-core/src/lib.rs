@@ -32,6 +32,11 @@ pub struct Agent {
     pub project_id: Option<String>,
     pub status: AgentStatus,
     pub stopped_at: Option<Timestamp>,
+    /// Why the agent last stopped, when the hub knows (spawn failure,
+    /// process exit, hub restart). Shown in the app and CLI so a stopped
+    /// agent never looks like a silent freeze.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
     pub pinned: bool,
 }
 
@@ -611,6 +616,7 @@ mod tests {
                 project_id: None,
                 status: AgentStatus::Running,
                 stopped_at: None,
+                stop_reason: None,
                 pinned: false,
             },
             Agent {
@@ -620,6 +626,7 @@ mod tests {
                 project_id: None,
                 status: AgentStatus::Stopped,
                 stopped_at: Some(now - STOPPED_AGENT_EXPANSION_SECS + 1),
+                stop_reason: None,
                 pinned: false,
             },
             Agent {
@@ -629,6 +636,7 @@ mod tests {
                 project_id: None,
                 status: AgentStatus::Stopped,
                 stopped_at: Some(0),
+                stop_reason: None,
                 pinned: true,
             },
             Agent {
@@ -638,6 +646,7 @@ mod tests {
                 project_id: None,
                 status: AgentStatus::Stopped,
                 stopped_at: Some(0),
+                stop_reason: None,
                 pinned: false,
             },
         ];

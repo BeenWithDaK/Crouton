@@ -89,6 +89,10 @@ impl Hub {
             if agent.status == AgentStatus::Running {
                 agent.status = AgentStatus::Stopped;
                 agent.stopped_at = Some(now);
+                agent.stop_reason = Some(
+                    "hub restarted; agent processes do not survive a hub restart - restart the agent"
+                        .to_owned(),
+                );
             }
             let _ = bus.register_agent(agent.name.clone(), agent.machine_id.clone());
             bus.set_connected(&agent.name, false);
@@ -231,6 +235,7 @@ impl Hub {
             project_id,
             status: AgentStatus::Running,
             stopped_at: None,
+            stop_reason: None,
             pinned: false,
         };
         agents.insert(agent.id.clone(), agent.clone());
@@ -242,10 +247,20 @@ impl Hub {
     }
 
     pub fn stop_agent(&self, agent_id: &str, now: Timestamp) -> Result<Agent, HubError> {
+        self.stop_agent_with_reason(agent_id, now, None)
+    }
+
+    pub fn stop_agent_with_reason(
+        &self,
+        agent_id: &str,
+        now: Timestamp,
+        reason: Option<String>,
+    ) -> Result<Agent, HubError> {
         let mut agents = self.agents.lock();
         let agent = agents.get_mut(agent_id).ok_or(HubError::UnknownAgent)?;
         agent.status = AgentStatus::Stopped;
         agent.stopped_at = Some(now);
+        agent.stop_reason = reason;
         self.crumbs.lock().set_connected(&agent.name, false);
         Ok(agent.clone())
     }
@@ -275,6 +290,7 @@ impl Hub {
         let agent = agents.get_mut(agent_id).ok_or(HubError::UnknownAgent)?;
         agent.status = AgentStatus::Running;
         agent.stopped_at = None;
+        agent.stop_reason = None;
         self.crumbs.lock().set_connected(&agent.name, true);
         Ok(agent.clone())
     }

@@ -1,6 +1,7 @@
 use crouton_core::Agent;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{
     collections::HashMap,
     net::TcpListener,
@@ -8,10 +9,40 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{process::Child, sync::Mutex, time::sleep};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Child,
+    sync::Mutex,
+    time::sleep,
+};
+
+/// The agent runtime binary the daemon spawns per agent. Overridable for
+/// tests and alternate runtimes; the ACP launch path will replace this.
+pub fn agent_command() -> String {
+    std::env::var("CROUTON_AGENT_COMMAND").unwrap_or_else(|_| "opencode".to_owned())
+}
+
+fn spawn_error(command: &str, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "agent runtime `{command}` not found on PATH - install it (or set              CROUTON_AGENT_COMMAND) and restart the agent; see the README quickstart"
+        )
+    } else {
+        format!("could not start agent runtime `{command}`: {error}")
+    }
+}
+
+fn exit_reason(status: std::process::ExitStatus, stderr_tail: &[String]) -> String {
+    let mut reason = format!("agent process exited ({status})");
+    if let Some(last) = stderr_tail.last() {
+        reason.push_str(&format!(": {last}"));
+    }
+    reason
+}
 
 struct RunningAgent {
     child: Child,
+    stderr_tail: Arc<std::sync::Mutex<Vec<String>>>,
     server_url: String,
     session_id: String,
     working_directory: PathBuf,
@@ -82,7 +113,8 @@ impl AgentProcesses {
         drop(listener);
         let server_url = format!("http://127.0.0.1:{port}");
         let mut config_file = ConfigFile::new()?;
-        let mut command = tokio::process::Command::new("opencode");
+        let program = agent_command();
+        let mut command = tokio::process::Command::new(&program);
         command
             .args([
                 "serve",
@@ -94,23 +126,43 @@ impl AgentProcesses {
             .current_dir(&working_directory)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(path) = config_file.path() {
             command.env("OPENCODE_CONFIG", path);
         }
         let mut child = command
             .spawn()
-            .map_err(|error| format!("could not start agent server: {error}"))?;
+            .map_err(|error| spawn_error(&program, &error))?;
+        // Keep the last stderr lines so an early exit can say why instead
+        // of vanishing into /dev/null.
+        let stderr_tail: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(mut tail) = tail.lock() {
+                        tail.push(line);
+                        if tail.len() > 20 {
+                            tail.remove(0);
+                        }
+                    }
+                }
+            });
+        }
 
         let mut is_ready = false;
         for _ in 0..50 {
-            if child
-                .try_wait()
-                .map_err(|error| error.to_string())?
-                .is_some()
-            {
-                return Err("agent server exited before becoming ready".to_owned());
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                // Give the stderr reader a moment to drain.
+                sleep(Duration::from_millis(50)).await;
+                let tail = stderr_tail.lock().map(|t| t.clone()).unwrap_or_default();
+                return Err(format!(
+                    "agent runtime `{program}` {} before becoming ready",
+                    exit_reason(status, &tail)
+                ));
             }
             if self
                 .request(self.client.get(format!("{server_url}/global/health")))
@@ -153,6 +205,7 @@ impl AgentProcesses {
             agent.id.clone(),
             RunningAgent {
                 child,
+                stderr_tail,
                 server_url,
                 session_id,
                 working_directory,
@@ -230,13 +283,46 @@ impl AgentProcesses {
         response.json().await.map_err(|error| error.to_string())
     }
 
+    /// Agents whose process has exited since start, with the reason.
+    /// Callers mark them stopped so the app/CLI never show a dead agent
+    /// as running.
+    pub async fn reap_dead(&self) -> Vec<(String, String)> {
+        let mut processes = self.processes.lock().await;
+        let mut dead = Vec::new();
+        processes.retain(|agent_id, process| match process.child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = process
+                    .stderr_tail
+                    .lock()
+                    .map(|t| t.clone())
+                    .unwrap_or_default();
+                dead.push((agent_id.clone(), exit_reason(status, &tail)));
+                if let Some(path) = &process.config_file {
+                    let _ = std::fs::remove_file(path);
+                }
+                false
+            }
+            _ => true,
+        });
+        dead
+    }
+
     async fn session(&self, agent_id: &str) -> Result<(String, String), String> {
-        self.processes
-            .lock()
-            .await
-            .get(agent_id)
-            .map(|process| (process.server_url.clone(), process.session_id.clone()))
-            .ok_or_else(|| "agent process is not running on this daemon".to_owned())
+        let mut processes = self.processes.lock().await;
+        let Some(process) = processes.get_mut(agent_id) else {
+            return Err("agent process is not running on this daemon".to_owned());
+        };
+        if let Ok(Some(status)) = process.child.try_wait() {
+            let tail = process
+                .stderr_tail
+                .lock()
+                .map(|t| t.clone())
+                .unwrap_or_default();
+            let reason = exit_reason(status, &tail);
+            processes.remove(agent_id);
+            return Err(format!("{reason} - restart the agent"));
+        }
+        Ok((process.server_url.clone(), process.session_id.clone()))
     }
 
     fn request(&self, request: RequestBuilder) -> RequestBuilder {
@@ -244,5 +330,21 @@ impl AgentProcesses {
             Some(password) => request.basic_auth("opencode", Some(password)),
             None => request,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_binary_error_names_the_binary() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let message = spawn_error("opencode", &error);
+        assert!(
+            message.contains("`opencode` not found on PATH"),
+            "{message}"
+        );
+        assert!(message.contains("CROUTON_AGENT_COMMAND"), "{message}");
     }
 }

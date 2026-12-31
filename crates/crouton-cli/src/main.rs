@@ -406,6 +406,11 @@ async fn run() -> Result<(), String> {
                 )
                 .await?;
                 print_json(&result);
+                // A blocked Crumb is a failure, not a success with a
+                // funny string: say why and exit nonzero.
+                if let Some(message) = send_failure(&result, &sender, &recipient) {
+                    return Err(message);
+                }
             }
             CrumbCommand::Human {
                 recipient,
@@ -573,4 +578,44 @@ fn print_json(value: &Value) {
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
     );
+}
+
+/// Human explanation for a non-delivered Crumb, or None if it delivered
+/// (or is waiting on approval, which is a normal outcome).
+fn send_failure(result: &Value, sender: &str, recipient: &str) -> Option<String> {
+    match result.as_str() {
+        Some("NotReachable") => Some(format!(
+            "Crumb not delivered: {sender} or {recipient} is not running.              Check `crouton agent list` - a stopped agent shows why it stopped."
+        )),
+        Some("PermissionDenied") => Some(format!(
+            "Crumb blocked: {sender} is not allowed to message {recipient}.              Allow the pair first: crouton crumb allow --sender {sender} --recipient {recipient}"
+        )),
+        Some("UnknownSender") => Some(format!(
+            "Crumb not delivered: no agent named {sender} is registered."
+        )),
+        _ => {
+            if result.get("ThreadLimitReached").is_some() {
+                Some("Crumb blocked: this thread hit its exchange limit.".to_owned())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_sends_explain_themselves() {
+        let message = send_failure(&json!("NotReachable"), "builder", "tester")
+            .expect("NotReachable is a failure");
+        assert!(message.contains("not running"), "{message}");
+        let message = send_failure(&json!("PermissionDenied"), "builder", "tester")
+            .expect("PermissionDenied is a failure");
+        assert!(message.contains("crumb allow"), "{message}");
+        assert!(send_failure(&json!({"Delivered": {}}), "a", "b").is_none());
+        assert!(send_failure(&json!({"ApprovalRequired": {}}), "a", "b").is_none());
+    }
 }

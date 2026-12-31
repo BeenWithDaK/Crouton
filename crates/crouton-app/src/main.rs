@@ -537,6 +537,11 @@ impl CroutonApp {
                 self.machine_name(&agent.machine_id),
                 self.project_name(agent.project_id.as_deref())
             ));
+            if agent.status == AgentStatus::Stopped {
+                if let Some(reason) = &agent.stop_reason {
+                    ui.colored_label(Color32::LIGHT_RED, format!("Stopped: {reason}"));
+                }
+            }
             if let Ok(machine_token) = machine_token(&agent.machine_id) {
                 let (label, action) = if agent.status == AgentStatus::Running {
                     ("Stop", "stop")
