@@ -5,4 +5,5 @@
 *.private.key
 *.crouton.lic
 license-ledger*.csv
+crouton.lic
 signing-keys/

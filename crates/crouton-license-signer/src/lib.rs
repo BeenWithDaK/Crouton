@@ -205,6 +205,9 @@ pub fn read_public_key(path: &Path) -> Result<(String, [u8; 32])> {
 ///
 /// `now` is the issue time in Unix seconds. The payload is serialized once by
 /// [`crouton_license::sign_license`] and the signature covers those exact bytes.
+///
+/// The ledger row is appended before the license file is written, so a failed
+/// ledger write leaves nothing behind and the command can simply be retried.
 pub fn sign(options: &SignOptions, now: i64) -> Result<SignOutcome> {
     let (key_id, signing_key) = read_private_key(&options.key_path)?;
 
@@ -235,13 +238,13 @@ pub fn sign(options: &SignOptions, now: i64) -> Result<SignOutcome> {
     payload.order_ref = options.order_ref.clone();
 
     let block = crouton_license::sign_license(&payload, &signing_key)?;
-    write_new(&options.out_path, &block, None)?;
 
     let ledger_path = options
         .ledger_path
         .clone()
         .unwrap_or_else(|| default_ledger_path(&options.key_path));
     append_ledger(&ledger_path, &payload)?;
+    write_new(&options.out_path, &block, None)?;
 
     Ok(SignOutcome {
         license_id,
