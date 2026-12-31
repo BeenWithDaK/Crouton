@@ -15,18 +15,32 @@ exchange cap still apply.
 
 ## Status
 
-Alpha, library-level. There is no `crouton agent add-acp` CLI command yet,
-and the daemon does not launch ACP agents yet; agent configuration is built
-in code, the same as `crouton-grok` today. Each reply starts a fresh agent
-process and session.
+Alpha, and wired into the daemon: `crouton agent start` launches the
+agent's ACP subprocess, opens a session, and keeps it warm. A delivered
+Crumb prompts that session with the thread as context and the streamed
+reply is posted back through the bus. If the process dies, the agent
+shows as stopped with the exit reason (including its last stderr line)
+in the app and `crouton agent list`.
+
+```sh
+crouton agent start --machine-id MACHINE_ID --name builder --runtime cursor
+crouton agent start --machine-id MACHINE_ID --name tester --runtime grok-build
+crouton agent restart --machine-id MACHINE_ID --agent-id AGENT_ID --runtime cursor
+```
+
+`--runtime` is optional: Crouton auto-detects whichever of Cursor /
+Grok Build is installed, and each agent remembers its runtime for
+restarts. `--agent-command "<command>"` runs any other ACP agent
+(split on whitespace, no shell quoting). `CROUTON_AGENT_RUNTIME` and
+`CROUTON_AGENT_COMMAND` set daemon-wide defaults.
 
 ## Tool permissions
 
 When the agent wants to run a tool it sends `session/request_permission`.
-Crouton routes that to a `PermissionHandler`. The default handler denies
-every tool call. Wiring these requests into Crouton's human approval queue
-is planned; until then, supply your own handler if you want to allow
-anything:
+The daemon denies every tool call by default — an agent can read and
+reply, but it cannot run commands or edit files through Crouton yet.
+Wiring these requests into Crouton's human approval queue is planned.
+Library users can supply their own `PermissionHandler`:
 
 ```rust
 use crouton_acp::{AcpAgent, AcpConfig, PermissionDecision, PermissionRequest};

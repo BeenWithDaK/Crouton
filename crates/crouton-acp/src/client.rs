@@ -2,7 +2,12 @@ use crate::permission::{
     DenyAllPermissions, PermissionHandler, PermissionOption, PermissionRequest,
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -89,7 +94,9 @@ pub struct PromptOutcome {
 
 /// A running ACP agent subprocess, spoken to over stdio JSON-RPC 2.0.
 pub struct AcpClient {
-    child: Child,
+    child: Arc<tokio::sync::Mutex<Child>>,
+    program: String,
+    stderr_tail: Arc<StdMutex<Vec<String>>>,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     next_id: u64,
@@ -115,7 +122,7 @@ impl AcpClient {
             .current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|source| AcpError::Spawn {
@@ -130,8 +137,27 @@ impl AcpClient {
             .stdout
             .take()
             .ok_or_else(|| AcpError::Malformed("agent stdout unavailable".to_owned()))?;
+        // Keep the last stderr lines so a process that dies can say why
+        // instead of vanishing into the daemon's own stderr.
+        let stderr_tail: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(mut tail) = tail.lock() {
+                        tail.push(line);
+                        if tail.len() > 20 {
+                            tail.remove(0);
+                        }
+                    }
+                }
+            });
+        }
         let mut client = Self {
-            child,
+            child: Arc::new(tokio::sync::Mutex::new(child)),
+            program: config.program.clone(),
+            stderr_tail,
             stdin,
             stdout: BufReader::new(stdout).lines(),
             next_id: 0,
@@ -196,9 +222,41 @@ impl AcpClient {
         Ok(outcome)
     }
 
+    /// The program this client launched, e.g. `agent` or `grok`.
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    /// Last lines the agent wrote to stderr, oldest first.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .map(|tail| tail.clone())
+            .unwrap_or_default()
+    }
+
+    /// If the agent process has exited, why: exit status plus its last
+    /// stderr line when it left one. `None` while it is still running.
+    /// Safe to call while a prompt is in flight.
+    pub async fn exit_reason(&self) -> Option<String> {
+        let status = self.child.lock().await.try_wait().ok()??;
+        // Give the stderr reader a moment to drain.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut reason = format!("agent process exited ({status})");
+        if let Some(last) = self.stderr_tail().last() {
+            reason.push_str(&format!(": {last}"));
+        }
+        Some(reason)
+    }
+
     /// Ends the agent subprocess.
-    pub async fn shutdown(mut self) {
-        let _ = self.child.kill().await;
+    pub async fn shutdown(self) {
+        let _ = self.child.lock().await.kill().await;
+    }
+
+    /// Kills the agent subprocess without consuming the client.
+    pub async fn kill(&self) {
+        let _ = self.child.lock().await.kill().await;
     }
 
     async fn request(&mut self, method: &'static str, params: Value) -> Result<Value, AcpError> {

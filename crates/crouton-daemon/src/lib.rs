@@ -53,8 +53,7 @@ impl AppState {
         for agent in hub.agents() {
             store.save("agents", &agent.id, &agent)?;
         }
-        let processes =
-            process::AgentProcesses::new().map_err(|error| format!("process manager: {error}"))?;
+        let processes = process::AgentProcesses::new();
         let (updates, _) = broadcast::channel(128);
         Ok(Self {
             hub: Arc::new(hub),
@@ -94,6 +93,75 @@ impl AppState {
             .route("/api/crumbs/threads/{thread_id}/mute", put(mute_thread))
             .route("/api/events", get(events))
             .with_state(self.clone())
+    }
+
+    /// A Crumb was delivered to a running agent: prompt its ACP session
+    /// with the thread and post the streamed reply back through the bus.
+    /// Runs in the background so sending never blocks on the agent. The
+    /// reply is posted directly (not via send), so agents do not bounce
+    /// replies off each other without a human or sender in between.
+    fn deliver_to_agent(&self, crumb: &crouton_core::Crumb) {
+        let Some(recipient) = crumb.recipient.clone() else {
+            return;
+        };
+        let Some(agent) = self.hub.agent_by_name(&recipient) else {
+            return;
+        };
+        if !self.processes.is_running(&agent.id) {
+            return;
+        }
+        let state = self.clone();
+        let crumb = crumb.clone();
+        tokio::spawn(async move {
+            let prompt = {
+                let messages = state.hub.thread_messages(&crumb.thread_id);
+                let mut prompt = format!(
+                    "You are {}, answering a message thread between AI agents in Crouton. \
+                     Reply with only your message to {}.\n\n",
+                    recipient, crumb.sender
+                );
+                for message in &messages {
+                    prompt.push_str(&format!("{}: {}\n", message.sender, message.body));
+                }
+                prompt
+            };
+            match state.processes.prompt(&agent.id, &prompt).await {
+                Ok(reply) => {
+                    let reply = reply.trim().to_owned();
+                    if reply.is_empty() {
+                        state.notify("agent-output", &agent.id);
+                        return;
+                    }
+                    let result = state.hub.post_agent_reply(
+                        &recipient,
+                        &crumb.sender,
+                        &crumb.thread_id,
+                        &reply,
+                        unix_time(),
+                    );
+                    if matches!(result, SendResult::Delivered(_)) {
+                        state.notify("crumb", &crumb.thread_id);
+                    }
+                    state.notify("agent-output", &agent.id);
+                }
+                Err(error) => {
+                    // If the process died, surface it as stopped with the
+                    // reason instead of leaving a running-looking corpse.
+                    for (agent_id, reason) in state.processes.reap_dead().await {
+                        if let Ok(stopped) =
+                            state
+                                .hub
+                                .stop_agent_with_reason(&agent_id, unix_time(), Some(reason))
+                        {
+                            let _ = state.store.save("agents", &stopped.id, &stopped);
+                            state.notify("agent", &stopped.id);
+                        }
+                    }
+                    let _ = error;
+                    state.notify("agent-output", &agent.id);
+                }
+            }
+        });
     }
 
     fn notify(&self, kind: &str, id: &str) {
@@ -346,6 +414,10 @@ struct StartAgent {
     name: Option<String>,
     project_id: Option<String>,
     directory: Option<String>,
+    /// `cursor` or `grok-build`; omitted = auto-detect what is installed.
+    runtime: Option<String>,
+    /// Custom ACP command line; wins over `runtime`.
+    agent_command: Option<String>,
 }
 
 async fn start_agent(
@@ -361,19 +433,30 @@ async fn start_agent(
             ApiError::new(StatusCode::CONFLICT, "no generated agent names remain")
         })?,
     };
+    let requested =
+        process::parse_runtime(input.runtime.as_deref(), input.agent_command.as_deref())
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
+    let runtime = process::resolve_runtime(requested, None, None)
+        .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error))?;
     let agent = state
         .hub
-        .start_agent(
+        .start_agent_with_runtime(
             &input.machine_id,
             &input.machine_token,
             name,
             input.project_id,
+            Some(runtime.label().to_owned()),
+            runtime.command_line(),
             unix_time(),
         )
         .map_err(ApiError::from)?;
     if let Err(error) = state
         .processes
-        .start(&agent, directory.as_deref().map(std::path::Path::new))
+        .start(
+            &agent,
+            directory.as_deref().map(std::path::Path::new),
+            runtime,
+        )
         .await
     {
         let stopped = state
@@ -399,6 +482,8 @@ async fn start_agent(
 struct AgentMachineAuth {
     machine_id: String,
     machine_token: String,
+    runtime: Option<String>,
+    agent_command: Option<String>,
 }
 
 async fn stop_agent(
@@ -442,9 +527,22 @@ async fn restart_agent(
         .restart_agent_on_machine(&agent_id, &input.machine_id, &input.machine_token, now)
         .map_err(ApiError::from)?;
     let directory = state.hub.project_directory(previous.project_id.as_deref());
+    let requested =
+        process::parse_runtime(input.runtime.as_deref(), input.agent_command.as_deref())
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
+    let runtime = process::resolve_runtime(
+        requested,
+        previous.runtime.as_deref(),
+        previous.agent_command.as_deref(),
+    )
+    .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error))?;
     if let Err(error) = state
         .processes
-        .restart(&agent, directory.as_deref().map(std::path::Path::new))
+        .restart(
+            &agent,
+            directory.as_deref().map(std::path::Path::new),
+            runtime.clone(),
+        )
         .await
     {
         let stopped = state
@@ -458,6 +556,14 @@ async fn restart_agent(
         state.notify("agent", &stopped.id);
         return Err(ApiError::new(StatusCode::BAD_GATEWAY, error));
     }
+    let agent = state
+        .hub
+        .set_agent_runtime(
+            &agent.id,
+            Some(runtime.label().to_owned()),
+            runtime.command_line(),
+        )
+        .map_err(ApiError::from)?;
     state
         .store
         .save("agents", &agent.id, &agent)
@@ -477,7 +583,7 @@ async fn prompt_agent(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
     Json(input): Json<AgentPrompt>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     state
         .hub
         .authorize_agent_machine(
@@ -487,13 +593,13 @@ async fn prompt_agent(
             unix_time(),
         )
         .map_err(ApiError::from)?;
-    state
+    let reply = state
         .processes
         .prompt(&agent_id, &input.prompt)
         .await
         .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error))?;
     state.notify("agent-output", &agent_id);
-    Ok(StatusCode::ACCEPTED)
+    Ok(Json(serde_json::json!({ "reply": reply })))
 }
 
 async fn agent_output(
@@ -648,6 +754,9 @@ async fn send_crumb(
         )
         .map_err(ApiError::from)?;
     state.notify("crumb", &input.thread_id);
+    if let SendResult::Delivered(crumb) = &result {
+        state.deliver_to_agent(crumb);
+    }
     Ok(Json(result))
 }
 
@@ -669,6 +778,9 @@ async fn send_human_crumb(
             .hub
             .send_human_crumb(&input.recipient, &input.thread_id, &input.body, unix_time());
     state.notify("crumb", &input.thread_id);
+    if let SendResult::Delivered(crumb) = &result {
+        state.deliver_to_agent(crumb);
+    }
     Ok(Json(result))
 }
 
@@ -721,6 +833,9 @@ async fn resolve_approval(
         .resolve_approval(&approval_id, input.approved)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "approval not found"))?;
     state.notify("approval", &approval_id);
+    if let SendResult::Delivered(crumb) = &result {
+        state.deliver_to_agent(crumb);
+    }
     Ok(Json(Some(result)))
 }
 
@@ -859,7 +974,7 @@ mod tests {
             hub: Arc::new(Hub::new("enrollment")),
             store: Arc::new(Store::open(":memory:").unwrap()),
             updates: broadcast::channel(1).0,
-            processes: Arc::new(process::AgentProcesses::new().unwrap()),
+            processes: Arc::new(process::AgentProcesses::new()),
             operator_token: Arc::new("test-token".to_owned()),
         };
         assert_eq!(
@@ -923,5 +1038,181 @@ mod tests {
             store.load_machine_tokens().unwrap(),
             vec![("machine-1".to_owned(), "hashed-token-value".to_owned())]
         );
+    }
+    fn mock_command() -> String {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../crouton-acp/tests/fixtures/mock_acp.py");
+        format!("python3 {}", fixture.display())
+    }
+
+    async fn test_state_with_machine() -> (AppState, String, String) {
+        let state = AppState::new("enroll".into(), "operator".into(), ":memory:", 20).unwrap();
+        let registration = register_machine(
+            State(state.clone()),
+            Json(RegisterMachine {
+                name: "laptop".into(),
+                address: None,
+                enrollment_token: "enroll".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        (
+            state,
+            registration.machine.id,
+            registration.machine_token.unwrap(),
+        )
+    }
+
+    async fn start_mock_agent(
+        state: &AppState,
+        machine_id: &str,
+        token: &str,
+        name: &str,
+        command: String,
+    ) -> Agent {
+        start_agent(
+            State(state.clone()),
+            Json(StartAgent {
+                machine_id: machine_id.to_owned(),
+                machine_token: token.to_owned(),
+                name: Some(name.to_owned()),
+                project_id: None,
+                directory: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+                runtime: None,
+                agent_command: Some(command),
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+    }
+
+    #[tokio::test]
+    async fn delivered_crumb_prompts_acp_agent_and_reply_lands_in_thread() {
+        let (state, machine_id, token) = test_state_with_machine().await;
+        let builder =
+            start_mock_agent(&state, &machine_id, &token, "builder", mock_command()).await;
+        let tester = start_mock_agent(&state, &machine_id, &token, "tester", mock_command()).await;
+        assert_eq!(builder.runtime.as_deref(), Some("custom"));
+        state.hub.set_permission("builder", "tester", true);
+        state.hub.set_permission("tester", "builder", true);
+
+        let result = send_crumb(
+            State(state.clone()),
+            Json(SendCrumb {
+                machine_id: machine_id.clone(),
+                machine_token: token.clone(),
+                sender: "builder".into(),
+                recipient: "tester".into(),
+                thread_id: "first".into(),
+                body: "@tester can you run the test suite?".into(),
+                is_action: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(matches!(result, SendResult::Delivered(_)));
+
+        // The reply is prompted in the background; poll the thread.
+        let mut messages = Vec::new();
+        for _ in 0..100 {
+            messages = state.hub.thread_messages("first");
+            if messages.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[1].sender, "tester");
+        assert_eq!(messages[1].recipient.as_deref(), Some("builder"));
+        // Mock asks permission once; daemon denies by default.
+        assert_eq!(messages[1].body, "Hello from mock. permission:no-once");
+
+        let output = state.processes.output(&tester.id).await.unwrap();
+        assert_eq!(output["runtime"], "custom");
+        assert_eq!(output["turns"][0]["permission_requests_denied"], 1);
+    }
+
+    #[tokio::test]
+    async fn blocked_pair_crumb_never_prompts_the_agent() {
+        let (state, machine_id, token) = test_state_with_machine().await;
+        start_mock_agent(&state, &machine_id, &token, "builder", mock_command()).await;
+        let tester = start_mock_agent(&state, &machine_id, &token, "tester", mock_command()).await;
+        // No allow: default-deny.
+        let result = send_crumb(
+            State(state.clone()),
+            Json(SendCrumb {
+                machine_id: machine_id.clone(),
+                machine_token: token.clone(),
+                sender: "builder".into(),
+                recipient: "tester".into(),
+                thread_id: "blocked".into(),
+                body: "hello?".into(),
+                is_action: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(result, SendResult::PermissionDenied);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(state.hub.thread_messages("blocked").is_empty());
+        let output = state.processes.output(&tester.id).await.unwrap();
+        assert_eq!(output["turns"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn agent_process_death_shows_stopped_with_reason() {
+        let (state, machine_id, token) = test_state_with_machine().await;
+        // Mock that opens a session, then exits with a stderr message.
+        let script =
+            std::env::temp_dir().join(format!("crouton-dying-acp-{}.py", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &script,
+            "import json,sys\n"
+                .to_owned()
+                + "def send(o):\n    sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+                + "while True:\n"
+                + "    line=sys.stdin.readline()\n"
+                + "    if not line: break\n"
+                + "    m=json.loads(line)\n"
+                + "    if m.get('method')=='initialize':\n"
+                + "        send({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':1,'agentCapabilities':{},'agentInfo':{'name':'dying'},'authMethods':[]}})\n"
+                + "    elif m.get('method')=='session/new':\n"
+                + "        send({'jsonrpc':'2.0','id':m['id'],'result':{'sessionId':'s1'}})\n"
+                + "        sys.stderr.write('model quota exhausted\\n'); sys.stderr.flush(); sys.exit(3)\n",
+        )
+        .unwrap();
+        let agent = start_mock_agent(
+            &state,
+            &machine_id,
+            &token,
+            "builder",
+            format!("python3 {}", script.display()),
+        )
+        .await;
+        // Listing agents reaps the dead process and records why.
+        let mut listed = Vec::new();
+        for _ in 0..40 {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, "Bearer operator".parse().unwrap());
+            listed = list_agents(State(state.clone()), headers).await.unwrap().0;
+            if listed
+                .iter()
+                .any(|a| a.id == agent.id && a.status == crouton_core::AgentStatus::Stopped)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let stopped = listed.iter().find(|a| a.id == agent.id).unwrap();
+        assert_eq!(stopped.status, crouton_core::AgentStatus::Stopped);
+        let reason = stopped.stop_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("exited"), "{reason}");
+        assert!(reason.contains("model quota exhausted"), "{reason}");
+        let _ = std::fs::remove_file(script);
     }
 }

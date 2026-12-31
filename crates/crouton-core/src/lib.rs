@@ -37,6 +37,14 @@ pub struct Agent {
     /// agent never looks like a silent freeze.
     #[serde(default)]
     pub stop_reason: Option<String>,
+    /// ACP runtime the daemon launches this agent with: `cursor`,
+    /// `grok-build`, or `custom`. `None` for agents created before
+    /// runtimes were recorded; the daemon auto-detects on restart.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// Custom ACP command line when `runtime` is `custom`.
+    #[serde(default)]
+    pub agent_command: Option<String>,
     pub pinned: bool,
 }
 
@@ -296,6 +304,44 @@ impl CrumbsBus {
             Some(recipient),
             body,
             None,
+            self.exchange_count(thread_id) + 1,
+            created_at,
+            false,
+        );
+        self.deliver(crumb.clone());
+        SendResult::Delivered(crumb)
+    }
+
+    /// Posts an agent's reply to the human operator in a thread the human
+    /// started. No name-pair permission applies (the human asked first),
+    /// but the agent must be connected and the exchange cap still counts.
+    pub fn send_to_human(
+        &mut self,
+        sender: &str,
+        thread_id: &str,
+        body: &str,
+        created_at: Timestamp,
+    ) -> SendResult {
+        if !self
+            .agents
+            .get(sender)
+            .is_some_and(|endpoint| endpoint.connected)
+        {
+            return SendResult::NotReachable;
+        }
+        if self.exchange_count(thread_id) >= self.exchange_limit {
+            return SendResult::ThreadLimitReached {
+                thread_id: thread_id.to_owned(),
+                limit: self.exchange_limit,
+            };
+        }
+        let machine_id = self.agents.get(sender).map(|e| e.machine_id.clone());
+        let crumb = self.make_crumb(
+            thread_id,
+            sender,
+            Some("human"),
+            body,
+            machine_id,
             self.exchange_count(thread_id) + 1,
             created_at,
             false,
@@ -617,6 +663,8 @@ mod tests {
                 status: AgentStatus::Running,
                 stopped_at: None,
                 stop_reason: None,
+                runtime: None,
+                agent_command: None,
                 pinned: false,
             },
             Agent {
@@ -627,6 +675,8 @@ mod tests {
                 status: AgentStatus::Stopped,
                 stopped_at: Some(now - STOPPED_AGENT_EXPANSION_SECS + 1),
                 stop_reason: None,
+                runtime: None,
+                agent_command: None,
                 pinned: false,
             },
             Agent {
@@ -637,6 +687,8 @@ mod tests {
                 status: AgentStatus::Stopped,
                 stopped_at: Some(0),
                 stop_reason: None,
+                runtime: None,
+                agent_command: None,
                 pinned: true,
             },
             Agent {
@@ -647,6 +699,8 @@ mod tests {
                 status: AgentStatus::Stopped,
                 stopped_at: Some(0),
                 stop_reason: None,
+                runtime: None,
+                agent_command: None,
                 pinned: false,
             },
         ];

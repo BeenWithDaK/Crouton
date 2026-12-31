@@ -216,6 +216,20 @@ impl Hub {
         project_id: Option<String>,
         now: Timestamp,
     ) -> Result<Agent, HubError> {
+        self.start_agent_with_runtime(machine_id, token, name, project_id, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_agent_with_runtime(
+        &self,
+        machine_id: &str,
+        token: &str,
+        name: String,
+        project_id: Option<String>,
+        runtime: Option<String>,
+        agent_command: Option<String>,
+        now: Timestamp,
+    ) -> Result<Agent, HubError> {
         self.authenticate_machine(machine_id, token)?;
         if !self.machines.lock().contains_key(machine_id) {
             return Err(HubError::UnknownMachine);
@@ -236,6 +250,8 @@ impl Hub {
             status: AgentStatus::Running,
             stopped_at: None,
             stop_reason: None,
+            runtime,
+            agent_command,
             pinned: false,
         };
         agents.insert(agent.id.clone(), agent.clone());
@@ -373,6 +389,54 @@ impl Hub {
 
     pub fn agent(&self, agent_id: &str) -> Option<Agent> {
         self.agents.lock().get(agent_id).cloned()
+    }
+
+    pub fn agent_by_name(&self, name: &str) -> Option<Agent> {
+        self.agents
+            .lock()
+            .values()
+            .find(|agent| agent.name == name)
+            .cloned()
+    }
+
+    /// Records the runtime an agent was (re)launched with, so a later
+    /// restart reuses it instead of auto-detecting again.
+    pub fn set_agent_runtime(
+        &self,
+        agent_id: &str,
+        runtime: Option<String>,
+        agent_command: Option<String>,
+    ) -> Result<Agent, HubError> {
+        let mut agents = self.agents.lock();
+        let agent = agents.get_mut(agent_id).ok_or(HubError::UnknownAgent)?;
+        agent.runtime = runtime;
+        agent.agent_command = agent_command;
+        Ok(agent.clone())
+    }
+
+    /// Posts a running agent's ACP reply back into a thread. Goes through
+    /// the bus, so the reply pair permission and exchange cap still apply;
+    /// replies to the human operator use the human thread rules.
+    pub fn post_agent_reply(
+        &self,
+        agent_name: &str,
+        recipient: &str,
+        thread_id: &str,
+        body: &str,
+        now: Timestamp,
+    ) -> SendResult {
+        self.refresh_connectivity(now);
+        let result = if recipient == "human" {
+            self.crumbs
+                .lock()
+                .send_to_human(agent_name, thread_id, body, now)
+        } else {
+            self.send_crumb(agent_name, recipient, thread_id, body, false, now)
+        };
+        if matches!(&result, SendResult::Delivered(_)) {
+            self.set_thread_project_from_agents(thread_id, agent_name, Some(recipient));
+        }
+        result
     }
 
     pub fn set_permission(&self, sender: &str, recipient: &str, allowed: bool) {
