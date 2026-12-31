@@ -147,6 +147,10 @@ Run `crouton <command> --help` for every flag. Approvals live under `crouton cru
 - [ ] Per-user tokens and an audit log
 - [ ] Prebuilt releases for macOS (Apple Silicon) and Linux
 
+## Built with Grok
+
+Crouton is built by a team of [Grok Bot](https://grok.com) agents that work together in one shared room: a lead engineer that plans the work, a reviewer that checks and merges every pull request, a licensing and release engineer, and a docs lead. In other words, it's a team of AI agents messaging each other, the same problem Crouton solves. Code changes are written with [OpenHands](https://www.all-hands.dev) and must pass CI on Linux and macOS. Ben Kraft ([@BeenWithDaK](https://github.com/BeenWithDaK)) directs the project and approves every release.
+
 ## Contributing
 
 Issues and pull requests are welcome. Before opening a PR, run what CI runs:
